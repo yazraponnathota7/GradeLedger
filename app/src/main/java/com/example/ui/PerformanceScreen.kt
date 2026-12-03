@@ -340,9 +340,10 @@ private fun PerformanceYearsListLevel(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "No Completed Years Yet",
+                            text = "No completed academic years yet",
                             style = MaterialTheme.typography.titleMedium,
-                            color = Slate900
+                            color = Slate900,
+                            textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
@@ -1404,7 +1405,7 @@ private fun CgpaHeroCard(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = cgpa?.let { formatGpa(it) } ?: "—",
+                            text = formatGpa(cgpa ?: 0.0),
                             style = TabularNumericStyle.copy(
                                 fontSize = 42.sp,
                                 color = PureWhite

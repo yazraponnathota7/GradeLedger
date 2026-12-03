@@ -656,7 +656,7 @@ private fun EmptyActiveYearsCard(
             }
             Spacer(modifier = Modifier.height(14.dp))
             Text(
-                text = if (hasCompletedYears) "All Academic Years Completed!" else "Start Tracking Your Marks",
+                text = if (hasCompletedYears) "All Academic Years Completed!" else "No Active Academic Year",
                 style = MaterialTheme.typography.titleLarge,
                 color = Slate900,
                 textAlign = TextAlign.Center
@@ -666,7 +666,7 @@ private fun EmptyActiveYearsCard(
                 text = if (hasCompletedYears) {
                     "Completed years are archived in Performance with CGPA & full Excel/PDF exports. Create a new Academic Year whenever you are ready."
                 } else {
-                    "Create an Academic Year to track Mid 1, Mid 2, Mid 3, Sem Exam marks, and SGPA."
+                    "Tap '+ New Year' to start tracking your marks, Mid 1–3 scores, Sem Exam, and SGPA."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = Slate600,

@@ -35,9 +35,8 @@ class AcademicRepository(private val dao: AcademicDao) {
 
     suspend fun ensureSeededIfEmpty() {
         seedMutex.withLock {
-            if (dao.countAcademicYears() == 0) {
-                SampleDataSeeder.seed(dao)
-            }
+            // Start with a clean empty state on first launch (no pre-populated sample years).
+            dao.countAcademicYears()
         }
     }
 
