@@ -71,7 +71,9 @@ class ProfilePreferencesStore(context: Context) {
                     "reportHtml" to item.reportHtml,
                     "triggerLabel" to item.triggerLabel,
                     "createdAtMillis" to item.createdAtMillis,
-                    "lastError" to item.lastError
+                    "lastError" to item.lastError,
+                    "pdfAttachment" to item.pdfAttachment,
+                    "excelAttachment" to item.excelAttachment
                 )
             }
             return SimpleJson.stringify(rows, indent = 0)
@@ -94,7 +96,9 @@ class ProfilePreferencesStore(context: Context) {
                         reportHtml = map["reportHtml"] as? String ?: "",
                         triggerLabel = map["triggerLabel"] as? String ?: "Queued Report",
                         createdAtMillis = (map["createdAtMillis"] as? Number)?.toLong() ?: 0L,
-                        lastError = map["lastError"] as? String
+                        lastError = map["lastError"] as? String,
+                        pdfAttachment = map["pdfAttachment"] as? String ?: "",
+                        excelAttachment = map["excelAttachment"] as? String ?: ""
                     )
                 }
             }.getOrDefault(emptyList())

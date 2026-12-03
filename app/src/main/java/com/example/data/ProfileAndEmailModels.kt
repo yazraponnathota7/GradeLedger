@@ -26,7 +26,9 @@ data class QueuedEmailReport(
     val reportHtml: String,
     val triggerLabel: String,
     val createdAtMillis: Long,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val pdfAttachment: String = "",
+    val excelAttachment: String = ""
 )
 
 fun computeInitials(name: String): String {

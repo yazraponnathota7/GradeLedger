@@ -54,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -101,12 +102,13 @@ fun ProfileScreen(
     modifier: Modifier = Modifier
 ) {
     val profile = uiState.studentProfile
+    val focusManager = LocalFocusManager.current
     var nameInput by remember(profile.name) { mutableStateOf(profile.name) }
     var idInput by remember(profile.studentId) { mutableStateOf(profile.studentId) }
     var branchInput by remember(profile.branch) { mutableStateOf(profile.branch) }
     var emailInput by remember(profile.email) { mutableStateOf(profile.email) }
 
-    LaunchedEffect(profile) {
+    LaunchedEffect(profile.name, profile.studentId, profile.branch, profile.email) {
         nameInput = profile.name
         idInput = profile.studentId
         branchInput = profile.branch
@@ -310,10 +312,15 @@ fun ProfileScreen(
 
                         Button(
                             onClick = {
+                                focusManager.clearFocus()
                                 onSaveProfile(nameInput, idInput, branchInput, emailInput)
                             },
+                            enabled = true,
                             shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = IndigoPrimary,
+                                contentColor = PureWhite
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)

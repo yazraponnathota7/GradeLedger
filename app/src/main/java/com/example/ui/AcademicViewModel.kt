@@ -22,8 +22,12 @@ import com.example.data.StudentProfile
 import com.example.data.SubjectEntity
 import com.example.email.EmailJsReportService
 import com.example.email.EmailSendResult
+import com.example.export.AcademicExcelExporter
+import com.example.export.AcademicPdfExporter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -592,16 +596,28 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun saveStudentProfile(name: String, studentId: String, branch: String, email: String) {
+        val cleanName = name.trim()
+        val cleanId = studentId.trim()
+        val cleanBranch = branch.trim()
+        val cleanEmail = email.trim()
+
+        if (cleanName.isEmpty() || cleanEmail.isEmpty()) {
+            _events.tryEmit(
+                UiEvent.ShowMessage("Please enter your Name and Recipient Email")
+            )
+            return
+        }
+
         val updated = studentProfileFlow.value.copy(
-            name = name.trim(),
-            studentId = studentId.trim(),
-            branch = branch.trim(),
-            email = email.trim()
+            name = cleanName,
+            studentId = cleanId,
+            branch = cleanBranch,
+            email = cleanEmail
         )
         profileStore.saveProfile(updated)
         studentProfileFlow.value = updated
         triggerSavedIndicator()
-        _events.tryEmit(UiEvent.ShowMessage("Profile saved", isSuccess = true))
+        _events.tryEmit(UiEvent.ShowMessage("Profile saved successfully!", isSuccess = true))
     }
 
     fun setAutoSendEmailEnabled(enabled: Boolean) {
@@ -619,17 +635,32 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
                 .flatMap { it.semesters }
                 .mapNotNull { it.semester.sgpa }
             val cgpa = if (completedSems.isNotEmpty()) completedSems.average() else null
-            val html = EmailJsReportService.buildFullReportHtml(profile, years, cgpa)
+            val (html, pdfDataUrl, excelDataUrl) = withContext(Dispatchers.Default) {
+                val reportHtml = EmailJsReportService.buildFullReportHtml(profile, years, cgpa)
+                val pdfUrl = runCatching {
+                    EmailJsReportService.toPdfDataUrl(
+                        AcademicPdfExporter.exportCompactAllAcademicYears(years, cgpa)
+                    )
+                }.getOrDefault("")
+                val excelUrl = runCatching {
+                    EmailJsReportService.toExcelDataUrl(
+                        AcademicExcelExporter.exportAllAcademicYears(years, cgpa)
+                    )
+                }.getOrDefault("")
+                Triple(reportHtml, pdfUrl, excelUrl)
+            }
             val report = QueuedEmailReport(
                 id = UUID.randomUUID().toString(),
                 toEmail = profile.email.trim(),
                 studentName = profile.name.trim(),
                 studentId = profile.studentId.trim(),
                 studentBranch = profile.branch.trim(),
-                reportSubject = "GradeLedger Academic Report — ${profile.name.ifBlank { "Student" }}",
+                reportSubject = EmailJsReportService.buildDefaultSubject(profile.name, profile.studentId),
                 reportHtml = html,
                 triggerLabel = "Manual Report",
-                createdAtMillis = System.currentTimeMillis()
+                createdAtMillis = System.currentTimeMillis(),
+                pdfAttachment = pdfDataUrl,
+                excelAttachment = excelDataUrl
             )
             dispatchOrQueueEmailReport(report, isAutomatic = false)
         }
@@ -661,31 +692,64 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
             .flatMap { it.semesters }
             .mapNotNull { it.semester.sgpa }
         val cgpa = if (completedSems.isNotEmpty()) completedSems.average() else null
+        val defaultSubject = EmailJsReportService.buildDefaultSubject(profile.name, profile.studentId)
 
         val report = if (isYearCompleted) {
+            val (html, pdfDataUrl, excelDataUrl) = withContext(Dispatchers.Default) {
+                val reportHtml = EmailJsReportService.buildYearReportHtml(profile, year, cgpa)
+                val pdfUrl = runCatching {
+                    EmailJsReportService.toPdfDataUrl(
+                        AcademicPdfExporter.exportCompactAcademicYear(year)
+                    )
+                }.getOrDefault("")
+                val excelUrl = runCatching {
+                    EmailJsReportService.toExcelDataUrl(
+                        AcademicExcelExporter.exportAcademicYear(year)
+                    )
+                }.getOrDefault("")
+                Triple(reportHtml, pdfUrl, excelUrl)
+            }
             QueuedEmailReport(
                 id = UUID.randomUUID().toString(),
                 toEmail = profile.email.trim(),
                 studentName = profile.name.trim(),
                 studentId = profile.studentId.trim(),
                 studentBranch = profile.branch.trim(),
-                reportSubject = "${year.year.title} Completed — Academic Report",
-                reportHtml = EmailJsReportService.buildYearReportHtml(profile, year, cgpa),
+                reportSubject = defaultSubject,
+                reportHtml = html,
                 triggerLabel = "${year.year.title} Completed",
-                createdAtMillis = System.currentTimeMillis()
+                createdAtMillis = System.currentTimeMillis(),
+                pdfAttachment = pdfDataUrl,
+                excelAttachment = excelDataUrl
             )
         } else {
             val sem = if (completedSemesterNumber == 2) year.sem2 else year.sem1
+            val (html, pdfDataUrl, excelDataUrl) = withContext(Dispatchers.Default) {
+                val reportHtml = EmailJsReportService.buildSemesterReportHtml(profile, year.year.title, sem)
+                val pdfUrl = runCatching {
+                    EmailJsReportService.toPdfDataUrl(
+                        AcademicPdfExporter.exportCompactSingleSemester(year.year.title, sem)
+                    )
+                }.getOrDefault("")
+                val excelUrl = runCatching {
+                    EmailJsReportService.toExcelDataUrl(
+                        AcademicExcelExporter.exportSingleSemester(year.year.title, sem)
+                    )
+                }.getOrDefault("")
+                Triple(reportHtml, pdfUrl, excelUrl)
+            }
             QueuedEmailReport(
                 id = UUID.randomUUID().toString(),
                 toEmail = profile.email.trim(),
                 studentName = profile.name.trim(),
                 studentId = profile.studentId.trim(),
                 studentBranch = profile.branch.trim(),
-                reportSubject = "${year.year.title} ${sem.semester.label} Completed — SGPA Report",
-                reportHtml = EmailJsReportService.buildSemesterReportHtml(profile, year.year.title, sem),
+                reportSubject = defaultSubject,
+                reportHtml = html,
                 triggerLabel = "${year.year.title} • ${sem.semester.label}",
-                createdAtMillis = System.currentTimeMillis()
+                createdAtMillis = System.currentTimeMillis(),
+                pdfAttachment = pdfDataUrl,
+                excelAttachment = excelDataUrl
             )
         }
         dispatchOrQueueEmailReport(report, isAutomatic = true)

@@ -17,6 +17,7 @@ import com.example.email.DEFAULT_TEMPLATE_ID
 import com.example.email.EmailJsConfig
 import com.example.email.EmailJsReportService
 import com.example.export.AcademicExcelExporter
+import com.example.export.AcademicPdfExporter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -183,10 +184,12 @@ class AcademicTrackerUnitTest {
                 studentName = profile.name,
                 studentId = profile.studentId,
                 studentBranch = profile.branch,
-                reportSubject = "Subject",
+                reportSubject = EmailJsReportService.buildDefaultSubject(profile.name, profile.studentId),
                 reportHtml = html,
                 triggerLabel = "PUC 1 • SEM-1",
-                createdAtMillis = 999L
+                createdAtMillis = 999L,
+                pdfAttachment = "data:application/pdf;base64,JVBERi0=",
+                excelAttachment = "data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,UEsDBBQ="
             )
         )
         val encodedQueue = ProfilePreferencesStore.encodeOutboxQueue(queued)
@@ -194,6 +197,105 @@ class AcademicTrackerUnitTest {
         assertEquals(1, decodedQueue.size)
         assertEquals("PUC 1 • SEM-1", decodedQueue.first().triggerLabel)
         assertEquals(html, decodedQueue.first().reportHtml)
+        assertEquals("data:application/pdf;base64,JVBERi0=", decodedQueue.first().pdfAttachment)
+        assertEquals(
+            "data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,UEsDBBQ=",
+            decodedQueue.first().excelAttachment
+        )
+    }
+
+    @Test
+    fun compactPdfAndExcelEmailAttachments_haveSubjectAndStayUnder50Kb() {
+        val profile = StudentProfile(
+            name = "Surya Ponna",
+            studentId = "N210456",
+            branch = "CSE",
+            email = "ponnasurya8@gmail.com",
+            autoSendEnabled = true
+        )
+        val ay1 = AcademicYearWithSemesters(
+            year = AcademicYearEntity(id = 1, title = "PUC 1 – 2024-25", isCompleted = true),
+            sem1 = sampleSemester(1, 9.13),
+            sem2 = sampleSemester(2, 9.38)
+        )
+        val ay2 = AcademicYearWithSemesters(
+            year = AcademicYearEntity(id = 2, title = "PUC 2 – 2025-26", isCompleted = true),
+            sem1 = sampleSemester(1, 9.20),
+            sem2 = sampleSemester(2, 9.40)
+        )
+
+        assertEquals(
+            "Academic Performance Report - Surya Ponna (N210456)",
+            EmailJsReportService.buildDefaultSubject(profile.name, profile.studentId)
+        )
+
+        val pdfBytes = AcademicPdfExporter.exportCompactAllAcademicYears(listOf(ay1, ay2), 9.28)
+        val pdfText = pdfBytes.toString(Charsets.ISO_8859_1)
+        assertTrue(pdfText.startsWith("%PDF-1.4"))
+        assertTrue(pdfText.contains("/BaseFont /Helvetica"))
+        assertTrue(pdfText.contains("/BaseFont /Helvetica-Bold"))
+        assertTrue(pdfText.trimEnd().endsWith("%%EOF"))
+
+        val excelBytes = AcademicExcelExporter.exportAllAcademicYears(listOf(ay1, ay2), 9.28)
+        val pdfDataUrl = EmailJsReportService.toPdfDataUrl(pdfBytes)
+        val excelDataUrl = EmailJsReportService.toExcelDataUrl(excelBytes)
+
+        assertTrue(pdfDataUrl.startsWith("data:application/pdf;base64,"))
+        assertTrue(
+            excelDataUrl.startsWith(
+                "data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,"
+            )
+        )
+
+        val combinedAttachmentBytes = pdfDataUrl.length + excelDataUrl.length
+        assertTrue(
+            "Combined attachment payload ($combinedAttachmentBytes bytes) must be under 50 KB",
+            combinedAttachmentBytes < 50_000
+        )
+
+        val report = QueuedEmailReport(
+            id = "test-1",
+            toEmail = profile.email,
+            studentName = profile.name,
+            studentId = profile.studentId,
+            studentBranch = profile.branch,
+            reportSubject = EmailJsReportService.buildDefaultSubject(profile.name, profile.studentId),
+            reportHtml = EmailJsReportService.buildFullReportHtml(profile, listOf(ay1, ay2), 9.28),
+            triggerLabel = "Manual Report",
+            createdAtMillis = 1000L,
+            pdfAttachment = pdfDataUrl,
+            excelAttachment = excelDataUrl
+        )
+
+        val cfg = EmailJsReportService.resolveConfig()
+        val withAttachments = EmailJsReportService.buildPayloadMap(cfg, report, includeAttachments = true)
+        @Suppress("UNCHECKED_CAST")
+        val paramsWithAtt = withAttachments["template_params"] as Map<String, Any?>
+        assertEquals(
+            "Academic Performance Report - Surya Ponna (N210456)",
+            paramsWithAtt["subject"]
+        )
+        assertEquals(pdfDataUrl, paramsWithAtt["pdf_attachment"])
+        assertEquals(excelDataUrl, paramsWithAtt["excel_attachment"])
+
+        val withoutAttachments = EmailJsReportService.buildPayloadMap(cfg, report, includeAttachments = false)
+        @Suppress("UNCHECKED_CAST")
+        val paramsNoAtt = withoutAttachments["template_params"] as Map<String, Any?>
+        assertEquals(
+            "Academic Performance Report - Surya Ponna (N210456)",
+            paramsNoAtt["subject"]
+        )
+        assertFalse(paramsNoAtt.containsKey("pdf_attachment"))
+        assertFalse(paramsNoAtt.containsKey("excel_attachment"))
+
+        assertTrue(EmailJsReportService.isAttachmentSizeRejection(413, ""))
+        assertTrue(
+            EmailJsReportService.isAttachmentSizeRejection(
+                400,
+                "Attachment size exceeds 50Kb limit"
+            )
+        )
+        assertFalse(EmailJsReportService.isAttachmentSizeRejection(401, "Invalid public key"))
     }
 
     private fun readSheetXml(xlsxBytes: ByteArray): String {

@@ -41,6 +41,9 @@ sealed interface EmailSendResult {
 object EmailJsReportService {
 
     private const val EMAILJS_SEND_ENDPOINT = "https://api.emailjs.com/api/v1.0/email/send"
+    private const val PDF_DATA_URL_PREFIX = "data:application/pdf;base64,"
+    private const val EXCEL_DATA_URL_PREFIX =
+        "data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,"
 
     fun resolveConfig(): EmailJsConfig {
         return EmailJsConfig(
@@ -48,6 +51,65 @@ object EmailJsReportService {
             templateId = DEFAULT_TEMPLATE_ID.trim(),
             publicKey = DEFAULT_PUBLIC_KEY.trim()
         )
+    }
+
+    fun buildDefaultSubject(studentName: String, studentId: String): String {
+        val safeName = studentName.trim().ifBlank { "Student" }
+        val safeId = studentId.trim().ifBlank { "—" }
+        return "Academic Performance Report - $safeName ($safeId)"
+    }
+
+    fun toPdfDataUrl(pdfBytes: ByteArray): String {
+        return PDF_DATA_URL_PREFIX + encodeBase64(pdfBytes)
+    }
+
+    fun toExcelDataUrl(excelBytes: ByteArray): String {
+        return EXCEL_DATA_URL_PREFIX + encodeBase64(excelBytes)
+    }
+
+    internal fun buildPayloadMap(
+        config: EmailJsConfig,
+        report: QueuedEmailReport,
+        includeAttachments: Boolean
+    ): Map<String, Any?> {
+        val templateParams = linkedMapOf<String, Any?>(
+            "to_email" to report.toEmail,
+            "student_name" to report.studentName.ifBlank { "Student" },
+            "student_id" to report.studentId.ifBlank { "—" },
+            "student_branch" to report.studentBranch.ifBlank { "—" },
+            "subject" to buildDefaultSubject(report.studentName, report.studentId),
+            "report_subject" to report.reportSubject,
+            "report_html" to report.reportHtml
+        )
+        if (includeAttachments) {
+            if (report.pdfAttachment.isNotBlank()) {
+                templateParams["pdf_attachment"] = report.pdfAttachment
+            }
+            if (report.excelAttachment.isNotBlank()) {
+                templateParams["excel_attachment"] = report.excelAttachment
+            }
+        }
+        return linkedMapOf(
+            "service_id" to config.serviceId,
+            "template_id" to config.templateId,
+            "user_id" to config.publicKey,
+            "template_params" to templateParams
+        )
+    }
+
+    internal fun isAttachmentSizeRejection(statusCode: Int, errorBody: String): Boolean {
+        if (statusCode == 413) return true
+        if (statusCode !in 400..499) return false
+        val lower = errorBody.lowercase()
+        return lower.contains("size") ||
+            lower.contains("limit") ||
+            lower.contains("large") ||
+            lower.contains("exceed") ||
+            lower.contains("50kb") ||
+            lower.contains("50 kb") ||
+            lower.contains("attachment") ||
+            lower.contains("payload") ||
+            lower.contains("too big")
     }
 
     suspend fun sendQueuedReport(
@@ -65,23 +127,67 @@ object EmailJsReportService {
             )
         }
 
-        val payloadMap = linkedMapOf<String, Any?>(
-            "service_id" to config.serviceId,
-            "template_id" to config.templateId,
-            "user_id" to config.publicKey,
-            "template_params" to linkedMapOf<String, Any?>(
-                "to_email" to report.toEmail,
-                "student_name" to report.studentName.ifBlank { "Student" },
-                "student_id" to report.studentId.ifBlank { "—" },
-                "student_branch" to report.studentBranch.ifBlank { "—" },
-                "report_subject" to report.reportSubject,
-                "report_html" to report.reportHtml
-            )
+        val hasAttachments = report.pdfAttachment.isNotBlank() || report.excelAttachment.isNotBlank()
+        val firstPayloadJson = SimpleJson.stringify(
+            buildPayloadMap(config, report, includeAttachments = hasAttachments),
+            indent = 0
         )
-        val payloadJson = SimpleJson.stringify(payloadMap, indent = 0)
 
+        val firstAttempt = postEmailJson(firstPayloadJson)
+        if (firstAttempt.statusCode in 200..299) {
+            return@withContext EmailSendResult.Success
+        }
+        if (firstAttempt.ioException != null) {
+            return@withContext EmailSendResult.NetworkFailure(
+                firstAttempt.ioException.message ?: "No network connection"
+            )
+        }
+        if (firstAttempt.otherException != null) {
+            return@withContext EmailSendResult.ApiFailure(
+                firstAttempt.otherException.message ?: "Failed to send email"
+            )
+        }
+
+        // If EmailJS rejects attachments due to size limit, automatically retry HTML-only without attachments
+        if (hasAttachments && isAttachmentSizeRejection(firstAttempt.statusCode, firstAttempt.errorBody)) {
+            val fallbackPayloadJson = SimpleJson.stringify(
+                buildPayloadMap(config, report, includeAttachments = false),
+                indent = 0
+            )
+            val retryAttempt = postEmailJson(fallbackPayloadJson)
+            if (retryAttempt.statusCode in 200..299) {
+                return@withContext EmailSendResult.Success
+            }
+            if (retryAttempt.ioException != null) {
+                return@withContext EmailSendResult.NetworkFailure(
+                    retryAttempt.ioException.message ?: "No network connection"
+                )
+            }
+            if (retryAttempt.otherException != null) {
+                return@withContext EmailSendResult.ApiFailure(
+                    retryAttempt.otherException.message ?: "Failed to send email"
+                )
+            }
+            return@withContext EmailSendResult.ApiFailure(
+                formatHttpError(retryAttempt.statusCode, retryAttempt.errorBody)
+            )
+        }
+
+        return@withContext EmailSendResult.ApiFailure(
+            formatHttpError(firstAttempt.statusCode, firstAttempt.errorBody)
+        )
+    }
+
+    private data class HttpPostAttempt(
+        val statusCode: Int = -1,
+        val errorBody: String = "",
+        val ioException: IOException? = null,
+        val otherException: Exception? = null
+    )
+
+    private fun postEmailJson(payloadJson: String): HttpPostAttempt {
         var conn: HttpURLConnection? = null
-        try {
+        return try {
             val url = URL(EMAILJS_SEND_ENDPOINT)
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -96,26 +202,51 @@ object EmailJsReportService {
                 os.flush()
             }
             val status = conn.responseCode
-            if (status in 200..299) {
-                EmailSendResult.Success
+            val errBody = if (status in 200..299) {
+                ""
             } else {
-                val errBody = runCatching {
+                runCatching {
                     conn.errorStream?.bufferedReader()?.readText()
                 }.getOrNull().orEmpty()
-                val msg = if (errBody.isNotBlank()) {
-                    "EmailJS HTTP $status: ${errBody.take(140)}"
-                } else {
-                    "EmailJS returned HTTP $status"
-                }
-                EmailSendResult.ApiFailure(msg)
             }
+            HttpPostAttempt(statusCode = status, errorBody = errBody)
         } catch (e: IOException) {
-            EmailSendResult.NetworkFailure(e.message ?: "No network connection")
+            HttpPostAttempt(ioException = e)
         } catch (e: Exception) {
-            EmailSendResult.ApiFailure(e.message ?: "Failed to send email")
+            HttpPostAttempt(otherException = e)
         } finally {
             conn?.disconnect()
         }
+    }
+
+    private fun formatHttpError(status: Int, errBody: String): String {
+        return if (errBody.isNotBlank()) {
+            "EmailJS HTTP $status: ${errBody.take(140)}"
+        } else {
+            "EmailJS returned HTTP $status"
+        }
+    }
+
+    internal fun encodeBase64(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        val sb = StringBuilder(((bytes.size + 2) / 3) * 4)
+        var i = 0
+        while (i < bytes.size) {
+            val b0 = bytes[i].toInt() and 0xFF
+            val hasB1 = i + 1 < bytes.size
+            val hasB2 = i + 2 < bytes.size
+            val b1 = if (hasB1) bytes[i + 1].toInt() and 0xFF else 0
+            val b2 = if (hasB2) bytes[i + 2].toInt() and 0xFF else 0
+
+            val triple = (b0 shl 16) or (b1 shl 8) or b2
+            sb.append(table[(triple ushr 18) and 0x3F])
+            sb.append(table[(triple ushr 12) and 0x3F])
+            sb.append(if (hasB1) table[(triple ushr 6) and 0x3F] else '=')
+            sb.append(if (hasB2) table[triple and 0x3F] else '=')
+            i += 3
+        }
+        return sb.toString()
     }
 
     fun buildSemesterReportHtml(

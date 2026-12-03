@@ -88,6 +88,7 @@ import com.example.ui.components.NewAcademicYearDialog
 import com.example.ui.components.RenameSubjectDialog
 import com.example.ui.components.ResetSampleDataDialog
 import com.example.ui.components.SplashOverlay
+import com.example.ui.theme.EmeraldDark
 import com.example.ui.theme.GradeLedgerTheme
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.IndigoSoft
@@ -129,6 +130,7 @@ fun GradeLedgerApp(
     var activeSavePayload by remember { mutableStateOf<PendingExportPayload?>(null) }
     var pendingJsonBackupText by remember { mutableStateOf<String?>(null) }
     var pendingRestoreConfirmation by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    var lastSnackbarIsSuccess by remember { mutableStateOf(false) }
 
     val savePdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
@@ -209,6 +211,7 @@ fun GradeLedgerApp(
         viewModel.events.collect { event ->
             when (event) {
                 is UiEvent.ShowMessage -> {
+                    lastSnackbarIsSuccess = event.isSuccess
                     snackbarHostState.currentSnackbarData?.dismiss()
                     snackbarHostState.showSnackbar(
                         message = event.message,
@@ -256,7 +259,7 @@ fun GradeLedgerApp(
                 SnackbarHost(hostState = snackbarHostState) { data ->
                     Snackbar(
                         snackbarData = data,
-                        containerColor = Slate900,
+                        containerColor = if (lastSnackbarIsSuccess) EmeraldDark else Slate900,
                         contentColor = PureWhite,
                         shape = RoundedCornerShape(12.dp)
                     )
