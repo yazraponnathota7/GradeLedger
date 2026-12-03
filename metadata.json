@@ -1,0 +1,6 @@
+{
+  "name": "GradeLedger",
+  "description": "Executive-grade Academic Marks & Performance Tracker with offline persistence and styled Excel & PDF reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

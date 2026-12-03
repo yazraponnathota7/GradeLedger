@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">GradeLedger</string>
+    <string name="splash_subtitle">Academic Marks &amp; CGPA Tracker</string>
+</resources>
