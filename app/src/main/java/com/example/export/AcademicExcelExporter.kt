@@ -219,7 +219,7 @@ object AcademicExcelExporter {
             builder.setText(colOffset + 0, currentRow, subject.name.uppercase(), ExcelStyle.SUBJECT_LIME)
             builder.merge(colOffset + 0, currentRow, colOffset + 2, currentRow, ExcelStyle.SUBJECT_LIME)
 
-            val semMarksNum = subject.semMarks.trim().toDoubleOrNull()
+            val semMarksNum = subject.semMarks.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
             if (semMarksNum != null) {
                 builder.setNumber(colOffset + 3, currentRow, semMarksNum, ExcelStyle.SCORE_CELL)
             } else {
@@ -254,12 +254,13 @@ object AcademicExcelExporter {
 
     private fun writeMarkCell(builder: XlsxWorkbookBuilder, col: Int, row: Int, rawValue: String) {
         val clean = rawValue.trim()
+        val num = clean.toDoubleOrNull()?.takeIf { it.isFinite() }
         when {
             clean.equals("AB", ignoreCase = true) -> {
                 builder.setText(col, row, "AB", ExcelStyle.SCORE_AB)
             }
-            clean.toDoubleOrNull() != null -> {
-                builder.setNumber(col, row, clean.toDouble(), ExcelStyle.SCORE_CELL)
+            num != null -> {
+                builder.setNumber(col, row, num, ExcelStyle.SCORE_CELL)
             }
             else -> {
                 builder.setText(col, row, "—", ExcelStyle.MUTED_DASH)

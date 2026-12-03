@@ -7,9 +7,13 @@ import com.example.data.ProfilePreferencesStore
 import com.example.data.QueuedEmailReport
 import com.example.data.SemesterEntity
 import com.example.data.SemesterWithSubjects
+import com.example.data.SilentAutoSendPlanner
 import com.example.data.StudentProfile
 import com.example.data.SubjectEntity
 import com.example.data.computeInitials
+import com.example.data.formatGpa
+import com.example.data.formatNumberClean
+import com.example.data.safeAverage
 import com.example.data.sanitizeMarkInput
 import com.example.email.DEFAULT_PUBLIC_KEY
 import com.example.email.DEFAULT_SERVICE_ID
@@ -20,6 +24,8 @@ import com.example.export.AcademicExcelExporter
 import com.example.export.AcademicPdfExporter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -296,6 +302,103 @@ class AcademicTrackerUnitTest {
             )
         )
         assertFalse(EmailJsReportService.isAttachmentSizeRejection(401, "Invalid public key"))
+    }
+
+    @Test
+    fun silent24HourScheduler_safeStorageParsing_and_mathGuards() {
+        val profile = StudentProfile(
+            name = "Surya Ponna",
+            studentId = "N210456",
+            branch = "CSE",
+            email = "ponnasurya8@gmail.com",
+            autoSendEnabled = true
+        )
+        val ayPartial = AcademicYearWithSemesters(
+            year = AcademicYearEntity(id = 10, title = "E1 – 2025-26", isCompleted = false),
+            sem1 = sampleSemester(1, 9.10),
+            sem2 = sampleSemester(2, null)
+        )
+        val now = 1_000_000L
+        assertNull(
+            SilentAutoSendPlanner.reconcileScheduledTask(
+                years = listOf(ayPartial),
+                profile = profile,
+                currentTask = null,
+                sentSignatures = emptyList(),
+                nowMillis = now
+            )
+        )
+
+        val ayReady = ayPartial.copy(sem2 = sampleSemester(2, 9.40))
+        val scheduled = SilentAutoSendPlanner.reconcileScheduledTask(
+            years = listOf(ayReady),
+            profile = profile,
+            currentTask = null,
+            sentSignatures = emptyList(),
+            nowMillis = now
+        )
+        assertNotNull(scheduled)
+        assertEquals("9.10_9.40", scheduled!!.sgpaSignature)
+        assertEquals(now + SilentAutoSendPlanner.TWENTY_FOUR_HOURS_MILLIS, scheduled.sendAtMillis)
+
+        // Same signature later should preserve original sendAtMillis
+        val preserved = SilentAutoSendPlanner.reconcileScheduledTask(
+            years = listOf(ayReady),
+            profile = profile,
+            currentTask = scheduled,
+            sentSignatures = emptyList(),
+            nowMillis = now + 50_000L
+        )
+        assertEquals(scheduled.sendAtMillis, preserved!!.sendAtMillis)
+
+        // Editing either SGPA resets 24h timer from latest edit
+        val ayEdited = ayReady.copy(sem2 = sampleSemester(2, 9.55))
+        val editTime = now + 120_000L
+        val resetTask = SilentAutoSendPlanner.reconcileScheduledTask(
+            years = listOf(ayEdited),
+            profile = profile,
+            currentTask = scheduled,
+            sentSignatures = emptyList(),
+            nowMillis = editTime
+        )
+        assertEquals("9.10_9.55", resetTask!!.sgpaSignature)
+        assertEquals(editTime + SilentAutoSendPlanner.TWENTY_FOUR_HOURS_MILLIS, resetTask.sendAtMillis)
+
+        // Already-sent signature can never schedule again
+        assertNull(
+            SilentAutoSendPlanner.reconcileScheduledTask(
+                years = listOf(ayEdited),
+                profile = profile,
+                currentTask = resetTask,
+                sentSignatures = listOf("9.10_9.55"),
+                nowMillis = editTime + 1_000L
+            )
+        )
+
+        // Corrupted JSON storage fallbacks never crash
+        assertTrue(ProfilePreferencesStore.decodeOutboxQueue("{broken json").isEmpty())
+        assertNull(ProfilePreferencesStore.decodeScheduledEmailTask("not-json"))
+        assertTrue(ProfilePreferencesStore.decodeSentSgpaSignatures("12345").isEmpty())
+        assertTrue(AcademicBackupManager.parseFromJson("corrupt").isFailure)
+
+        val roundTripTask = ProfilePreferencesStore.decodeScheduledEmailTask(
+            ProfilePreferencesStore.encodeScheduledEmailTask(resetTask)
+        )
+        assertEquals(resetTask, roundTripTask)
+
+        // Division-by-zero & NaN/Infinity math guards
+        assertNull(safeAverage(emptyList()))
+        assertNull(safeAverage(listOf(Double.NaN, Double.POSITIVE_INFINITY)))
+        assertEquals("0.00", formatGpa(Double.NaN))
+        assertEquals("0", formatNumberClean(Double.NaN))
+
+        // Attachment generation failure safely falls back without crashing
+        val (fallbackPdf, fallbackExcel) = EmailJsReportService.buildSafeAttachments(
+            pdfGenerator = { throw IllegalStateException("PDF boom") },
+            excelGenerator = { throw IllegalStateException("Excel boom") }
+        )
+        assertEquals("", fallbackPdf)
+        assertEquals("", fallbackExcel)
     }
 
     private fun readSheetXml(xlsxBytes: ByteArray): String {

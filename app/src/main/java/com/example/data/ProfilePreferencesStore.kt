@@ -11,16 +11,18 @@ class ProfilePreferencesStore(context: Context) {
     )
 
     fun loadProfile(): StudentProfile {
-        return StudentProfile(
-            name = prefs.getString(KEY_NAME, "") ?: "",
-            studentId = prefs.getString(KEY_STUDENT_ID, "") ?: "",
-            branch = prefs.getString(KEY_BRANCH, "") ?: "",
-            email = prefs.getString(KEY_EMAIL, "") ?: "",
-            autoSendEnabled = prefs.getBoolean(KEY_AUTO_SEND, false),
-            emailJsServiceId = prefs.getString(KEY_SERVICE_ID, "") ?: "",
-            emailJsTemplateId = prefs.getString(KEY_TEMPLATE_ID, "") ?: "",
-            emailJsPublicKey = prefs.getString(KEY_PUBLIC_KEY, "") ?: ""
-        )
+        return runCatching {
+            StudentProfile(
+                name = prefs.getString(KEY_NAME, "") ?: "",
+                studentId = prefs.getString(KEY_STUDENT_ID, "") ?: "",
+                branch = prefs.getString(KEY_BRANCH, "") ?: "",
+                email = prefs.getString(KEY_EMAIL, "") ?: "",
+                autoSendEnabled = prefs.getBoolean(KEY_AUTO_SEND, false),
+                emailJsServiceId = prefs.getString(KEY_SERVICE_ID, "") ?: "",
+                emailJsTemplateId = prefs.getString(KEY_TEMPLATE_ID, "") ?: "",
+                emailJsPublicKey = prefs.getString(KEY_PUBLIC_KEY, "") ?: ""
+            )
+        }.getOrDefault(StudentProfile())
     }
 
     fun saveProfile(profile: StudentProfile) {
@@ -37,13 +39,45 @@ class ProfilePreferencesStore(context: Context) {
     }
 
     fun loadOutboxQueue(): List<QueuedEmailReport> {
-        val raw = prefs.getString(KEY_EMAIL_OUTBOX_QUEUE, null) ?: return emptyList()
-        return decodeOutboxQueue(raw)
+        return runCatching {
+            val raw = prefs.getString(KEY_EMAIL_OUTBOX_QUEUE, null) ?: return emptyList()
+            decodeOutboxQueue(raw)
+        }.getOrDefault(emptyList())
     }
 
     fun saveOutboxQueue(queue: List<QueuedEmailReport>) {
         prefs.edit()
             .putString(KEY_EMAIL_OUTBOX_QUEUE, encodeOutboxQueue(queue))
+            .apply()
+    }
+
+    fun loadScheduledEmailTask(): ScheduledEmailTask? {
+        return runCatching {
+            val raw = prefs.getString(KEY_SCHEDULED_EMAIL_TASK, null) ?: return null
+            decodeScheduledEmailTask(raw)
+        }.getOrNull()
+    }
+
+    fun saveScheduledEmailTask(task: ScheduledEmailTask?) {
+        val editor = prefs.edit()
+        if (task == null) {
+            editor.remove(KEY_SCHEDULED_EMAIL_TASK)
+        } else {
+            editor.putString(KEY_SCHEDULED_EMAIL_TASK, encodeScheduledEmailTask(task))
+        }
+        editor.apply()
+    }
+
+    fun loadSentSgpaSignatures(): List<String> {
+        return runCatching {
+            val raw = prefs.getString(KEY_SENT_SGPA_SIGNATURES, null) ?: return emptyList()
+            decodeSentSgpaSignatures(raw)
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveSentSgpaSignatures(signatures: List<String>) {
+        prefs.edit()
+            .putString(KEY_SENT_SGPA_SIGNATURES, encodeSentSgpaSignatures(signatures))
             .apply()
     }
 
@@ -58,6 +92,8 @@ class ProfilePreferencesStore(context: Context) {
         private const val KEY_TEMPLATE_ID = "emailjs_template_id"
         private const val KEY_PUBLIC_KEY = "emailjs_public_key"
         const val KEY_EMAIL_OUTBOX_QUEUE = "email_outbox_queue"
+        const val KEY_SCHEDULED_EMAIL_TASK = "scheduled_email_task"
+        const val KEY_SENT_SGPA_SIGNATURES = "sent_sgpa_signatures"
 
         internal fun encodeOutboxQueue(queue: List<QueuedEmailReport>): String {
             val rows = queue.map { item ->
@@ -101,6 +137,45 @@ class ProfilePreferencesStore(context: Context) {
                         excelAttachment = map["excelAttachment"] as? String ?: ""
                     )
                 }
+            }.getOrDefault(emptyList())
+        }
+
+        internal fun encodeScheduledEmailTask(task: ScheduledEmailTask): String {
+            return SimpleJson.stringify(
+                linkedMapOf<String, Any?>(
+                    "yearId" to task.yearId,
+                    "yearTitle" to task.yearTitle,
+                    "sgpaSignature" to task.sgpaSignature,
+                    "sendAt" to task.sendAtMillis
+                ),
+                indent = 0
+            )
+        }
+
+        internal fun decodeScheduledEmailTask(raw: String): ScheduledEmailTask? {
+            return runCatching {
+                val map = SimpleJson.parse(raw) as? Map<*, *> ?: return null
+                val yearId = (map["yearId"] as? Number)?.toLong() ?: return null
+                val yearTitle = (map["yearTitle"] as? String).orEmpty()
+                val signature = (map["sgpaSignature"] as? String)?.takeIf { it.isNotBlank() } ?: return null
+                val sendAt = (map["sendAt"] as? Number)?.toLong() ?: return null
+                ScheduledEmailTask(
+                    yearId = yearId,
+                    yearTitle = yearTitle,
+                    sgpaSignature = signature,
+                    sendAtMillis = sendAt
+                )
+            }.getOrNull()
+        }
+
+        internal fun encodeSentSgpaSignatures(signatures: List<String>): String {
+            return SimpleJson.stringify(signatures.distinct(), indent = 0)
+        }
+
+        internal fun decodeSentSgpaSignatures(raw: String): List<String> {
+            return runCatching {
+                val list = SimpleJson.parse(raw) as? List<*> ?: return emptyList()
+                list.mapNotNull { (it as? String)?.takeIf { s -> s.isNotBlank() } }.distinct()
             }.getOrDefault(emptyList())
         }
     }

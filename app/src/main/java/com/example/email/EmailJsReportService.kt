@@ -44,6 +44,7 @@ object EmailJsReportService {
     private const val PDF_DATA_URL_PREFIX = "data:application/pdf;base64,"
     private const val EXCEL_DATA_URL_PREFIX =
         "data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,"
+    internal const val MAX_COMBINED_ATTACHMENT_CHARS = 48_000
 
     fun resolveConfig(): EmailJsConfig {
         return EmailJsConfig(
@@ -65,6 +66,47 @@ object EmailJsReportService {
 
     fun toExcelDataUrl(excelBytes: ByteArray): String {
         return EXCEL_DATA_URL_PREFIX + encodeBase64(excelBytes)
+    }
+
+    fun buildSafeAttachments(
+        pdfGenerator: () -> ByteArray,
+        excelGenerator: () -> ByteArray
+    ): Pair<String, String> {
+        val pdfUrl = try {
+            toPdfDataUrl(pdfGenerator())
+        } catch (e: Exception) {
+            safeLogError("PDF attachment generation failed", e)
+            ""
+        }
+        val excelUrl = try {
+            toExcelDataUrl(excelGenerator())
+        } catch (e: Exception) {
+            safeLogError("Excel attachment generation failed", e)
+            ""
+        }
+        val totalChars = pdfUrl.length + excelUrl.length
+        return if (totalChars <= MAX_COMBINED_ATTACHMENT_CHARS) {
+            pdfUrl to excelUrl
+        } else {
+            safeLogError(
+                "Combined attachments ($totalChars chars) exceed EmailJS 50 KB budget; falling back to HTML-only email",
+                null
+            )
+            "" to ""
+        }
+    }
+
+    private fun safeLogError(message: String, throwable: Throwable?) {
+        val loggedToAndroid = runCatching {
+            if (throwable != null) {
+                android.util.Log.e("EmailJsReportService", message, throwable)
+            } else {
+                android.util.Log.e("EmailJsReportService", message)
+            }
+        }.isSuccess
+        if (!loggedToAndroid) {
+            System.err.println("EmailJsReportService: $message ${throwable?.message.orEmpty()}")
+        }
     }
 
     internal fun buildPayloadMap(

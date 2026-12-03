@@ -96,7 +96,7 @@ data class SubjectEntity(
             val parsed = if (raw.equals("AB", ignoreCase = true) || raw.isEmpty()) {
                 null
             } else {
-                raw.toDoubleOrNull()
+                raw.toDoubleOrNull()?.takeIf { it.isFinite() }
             }
             MidEntry(
                 index = idx,
@@ -167,14 +167,15 @@ data class SemesterWithSubjects(
         return theorySubjects.sumOf { subject ->
             val raw = subject.midValue(midIndex).trim()
             if (raw.equals("AB", ignoreCase = true) || raw.isEmpty()) 0.0
-            else raw.toDoubleOrNull() ?: 0.0
+            else raw.toDoubleOrNull()?.takeIf { it.isFinite() } ?: 0.0
         }
     }
 
     fun midNumericCount(midIndex: Int): Int {
         return theorySubjects.count { subject ->
             val raw = subject.midValue(midIndex).trim()
-            !raw.equals("AB", ignoreCase = true) && raw.toDoubleOrNull() != null
+            !raw.equals("AB", ignoreCase = true) &&
+                raw.toDoubleOrNull()?.let { it.isFinite() } == true
         }
     }
 
@@ -191,7 +192,22 @@ data class AcademicYearWithSemesters(
     val semesters: List<SemesterWithSubjects> get() = listOf(sem1, sem2)
 }
 
+fun safeAverage(values: List<Double>): Double? {
+    val finite = values.filter { it.isFinite() }
+    if (finite.isEmpty()) return null
+    return finite.sum() / finite.size.toDouble()
+}
+
+fun resolveValidSgpa(semester: SemesterEntity): Double? {
+    val fromValue = semester.sgpa?.takeIf { it.isFinite() && it in 0.0..10.0 }
+    if (fromValue != null) return fromValue
+    val raw = semester.sgpaText.trim()
+    if (raw.isEmpty()) return null
+    return raw.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..10.0 }
+}
+
 fun formatNumberClean(value: Double): String {
+    if (!value.isFinite()) return "0"
     return if (value % 1.0 == 0.0) {
         value.toInt().toString()
     } else {
@@ -200,7 +216,10 @@ fun formatNumberClean(value: Double): String {
     }
 }
 
-fun formatGpa(value: Double): String = String.format(Locale.US, "%.2f", value)
+fun formatGpa(value: Double): String {
+    if (!value.isFinite()) return "0.00"
+    return String.format(Locale.US, "%.2f", value)
+}
 
 fun sanitizeMarkInput(raw: String): String {
     val trimmed = raw.trim()

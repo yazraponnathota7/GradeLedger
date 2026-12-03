@@ -106,7 +106,7 @@ object AcademicBackupManager {
                 semsRaw.forEach { semAny ->
                     val sMap = semAny as? Map<*, *> ?: return@forEach
                     val semNum = ((sMap["semesterNumber"] as? Number)?.toInt() ?: 1).coerceIn(1, 2)
-                    val sgpa = (sMap["sgpa"] as? Number)?.toDouble()
+                    val sgpa = (sMap["sgpa"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it in 0.0..10.0 }
                     val sgpaText = (sMap["sgpaText"] as? String) ?: sgpa?.let { formatGpa(it) }.orEmpty()
                     val semCompleted = sMap["isCompleted"] as? Boolean ?: (sgpa != null)
 

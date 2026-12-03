@@ -144,7 +144,7 @@ class AcademicRepository(private val dao: AcademicDao) {
         sgpaInput: String
     ): ConfirmSgpaResult {
         val parsed = sgpaInput.trim().toDoubleOrNull()
-        if (parsed == null || parsed < 0.0 || parsed > 10.0) {
+        if (parsed == null || !parsed.isFinite() || parsed < 0.0 || parsed > 10.0) {
             return ConfirmSgpaResult.InvalidInput
         }
         val formatted = formatGpa(parsed)

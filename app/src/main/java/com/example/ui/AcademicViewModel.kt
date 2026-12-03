@@ -18,8 +18,10 @@ import com.example.data.ProfilePreferencesStore
 import com.example.data.QueuedEmailReport
 import com.example.data.SemesterEntity
 import com.example.data.SemesterWithSubjects
+import com.example.data.SilentAutoSendPlanner
 import com.example.data.StudentProfile
 import com.example.data.SubjectEntity
+import com.example.data.safeAverage
 import com.example.email.EmailJsReportService
 import com.example.email.EmailSendResult
 import com.example.export.AcademicExcelExporter
@@ -27,6 +29,7 @@ import com.example.export.AcademicPdfExporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -153,8 +156,11 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private val outboxMutex = Mutex()
+    private val autoSendMutex = Mutex()
     private var savedBadgeJob: Job? = null
     private var settleRevealJob: Job? = null
+    private var sgpaScheduleDebounceJob: Job? = null
+    private var scheduleTickerJob: Job? = null
     private var autoSelectedInitialSemester = false
     private var latestAllYears: List<AcademicYearWithSemesters> = emptyList()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -259,11 +265,7 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         }
 
         val completedSems = completed.flatMap { it.semesters }.mapNotNull { it.semester.sgpa }
-        val calculatedCgpa = if (completedSems.isNotEmpty()) {
-            completedSems.average()
-        } else {
-            null
-        }
+        val calculatedCgpa = safeAverage(completedSems)
 
         AcademicUiState(
             isLoading = !meta.isSeeded,
@@ -295,6 +297,7 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.ensureSeededIfEmpty()
             isSeededFlow.value = true
+            checkAndExecuteScheduledEmailTask()
         }
         registerNetworkObserver()
         if (isNetworkAvailableFlow.value && outboxQueueFlow.value.isNotEmpty()) {
@@ -302,10 +305,18 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
                 flushEmailOutboxQueue(showFeedbackWhenEmpty = false)
             }
         }
+        scheduleTickerJob = viewModelScope.launch {
+            while (isActive) {
+                delay(SilentAutoSendPlanner.SCHEDULE_POLL_INTERVAL_MILLIS)
+                checkAndExecuteScheduledEmailTask()
+            }
+        }
     }
 
     override fun onCleared() {
         super.onCleared()
+        sgpaScheduleDebounceJob?.cancel()
+        scheduleTickerJob?.cancel()
         networkCallback?.let { cb ->
             runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
         }
@@ -323,10 +334,11 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 isNetworkAvailableFlow.value = true
-                if (outboxQueueFlow.value.isNotEmpty()) {
-                    viewModelScope.launch {
+                viewModelScope.launch {
+                    if (outboxQueueFlow.value.isNotEmpty()) {
                         flushEmailOutboxQueue(showFeedbackWhenEmpty = false)
                     }
+                    checkAndExecuteScheduledEmailTask()
                 }
             }
 
@@ -443,6 +455,7 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
             repository.deleteAcademicYear(yearId)
             triggerSavedIndicator()
             _events.tryEmit(UiEvent.ShowMessage("Academic Year deleted"))
+            scheduleSilent24HourEvaluation(preferredYearId = null, debounceMs = 0L)
         }
     }
 
@@ -511,6 +524,10 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.updateSgpaDraft(semester, sgpaText)
             triggerSavedIndicator()
+            scheduleSilent24HourEvaluation(
+                preferredYearId = semester.academicYearId,
+                debounceMs = SilentAutoSendPlanner.SGPA_DEBOUNCE_MILLIS
+            )
         }
     }
 
@@ -534,10 +551,9 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
                             isSuccess = true
                         )
                     )
-                    maybeAutoSendOnCompletion(
-                        yearId = year.id,
-                        completedSemesterNumber = semester.semesterNumber,
-                        isYearCompleted = false
+                    scheduleSilent24HourEvaluation(
+                        preferredYearId = year.id,
+                        debounceMs = SilentAutoSendPlanner.SGPA_DEBOUNCE_MILLIS
                     )
                 }
                 is ConfirmSgpaResult.YearCompleted -> {
@@ -551,10 +567,9 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
                             isSuccess = true
                         )
                     )
-                    maybeAutoSendOnCompletion(
-                        yearId = year.id,
-                        completedSemesterNumber = semester.semesterNumber,
-                        isYearCompleted = true
+                    scheduleSilent24HourEvaluation(
+                        preferredYearId = year.id,
+                        debounceMs = SilentAutoSendPlanner.SGPA_DEBOUNCE_MILLIS
                     )
                 }
             }
@@ -565,6 +580,10 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.unlockSemester(semester)
             triggerSavedIndicator()
+            scheduleSilent24HourEvaluation(
+                preferredYearId = semester.academicYearId,
+                debounceMs = SilentAutoSendPlanner.SGPA_DEBOUNCE_MILLIS
+            )
         }
     }
 
@@ -618,6 +637,10 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         studentProfileFlow.value = updated
         triggerSavedIndicator()
         _events.tryEmit(UiEvent.ShowMessage("Profile saved successfully!", isSuccess = true))
+        scheduleSilent24HourEvaluation(
+            preferredYearId = null,
+            debounceMs = SilentAutoSendPlanner.SGPA_DEBOUNCE_MILLIS
+        )
     }
 
     fun setAutoSendEmailEnabled(enabled: Boolean) {
@@ -625,6 +648,10 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         profileStore.saveProfile(updated)
         studentProfileFlow.value = updated
         triggerSavedIndicator()
+        scheduleSilent24HourEvaluation(
+            preferredYearId = null,
+            debounceMs = if (enabled) SilentAutoSendPlanner.SGPA_DEBOUNCE_MILLIS else 0L
+        )
     }
 
     fun sendCurrentReportNow() {
@@ -634,19 +661,13 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
             val completedSems = years.filter { it.year.isCompleted }
                 .flatMap { it.semesters }
                 .mapNotNull { it.semester.sgpa }
-            val cgpa = if (completedSems.isNotEmpty()) completedSems.average() else null
+            val cgpa = safeAverage(completedSems)
             val (html, pdfDataUrl, excelDataUrl) = withContext(Dispatchers.Default) {
                 val reportHtml = EmailJsReportService.buildFullReportHtml(profile, years, cgpa)
-                val pdfUrl = runCatching {
-                    EmailJsReportService.toPdfDataUrl(
-                        AcademicPdfExporter.exportCompactAllAcademicYears(years, cgpa)
-                    )
-                }.getOrDefault("")
-                val excelUrl = runCatching {
-                    EmailJsReportService.toExcelDataUrl(
-                        AcademicExcelExporter.exportAllAcademicYears(years, cgpa)
-                    )
-                }.getOrDefault("")
+                val (pdfUrl, excelUrl) = EmailJsReportService.buildSafeAttachments(
+                    pdfGenerator = { AcademicPdfExporter.exportCompactAllAcademicYears(years, cgpa) },
+                    excelGenerator = { AcademicExcelExporter.exportAllAcademicYears(years, cgpa) }
+                )
                 Triple(reportHtml, pdfUrl, excelUrl)
             }
             val report = QueuedEmailReport(
@@ -678,81 +699,110 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         _events.tryEmit(UiEvent.ShowMessage("Outbox queue cleared"))
     }
 
-    private suspend fun maybeAutoSendOnCompletion(
-        yearId: Long,
-        completedSemesterNumber: Int,
-        isYearCompleted: Boolean
-    ) {
-        val profile = studentProfileFlow.value
-        if (!profile.autoSendEnabled) return
-
-        val years = repository.academicYears.first()
-        val year = years.firstOrNull { it.year.id == yearId } ?: return
-        val completedSems = years.filter { it.year.isCompleted }
-            .flatMap { it.semesters }
-            .mapNotNull { it.semester.sgpa }
-        val cgpa = if (completedSems.isNotEmpty()) completedSems.average() else null
-        val defaultSubject = EmailJsReportService.buildDefaultSubject(profile.name, profile.studentId)
-
-        val report = if (isYearCompleted) {
-            val (html, pdfDataUrl, excelDataUrl) = withContext(Dispatchers.Default) {
-                val reportHtml = EmailJsReportService.buildYearReportHtml(profile, year, cgpa)
-                val pdfUrl = runCatching {
-                    EmailJsReportService.toPdfDataUrl(
-                        AcademicPdfExporter.exportCompactAcademicYear(year)
-                    )
-                }.getOrDefault("")
-                val excelUrl = runCatching {
-                    EmailJsReportService.toExcelDataUrl(
-                        AcademicExcelExporter.exportAcademicYear(year)
-                    )
-                }.getOrDefault("")
-                Triple(reportHtml, pdfUrl, excelUrl)
+    private fun scheduleSilent24HourEvaluation(preferredYearId: Long?, debounceMs: Long) {
+        sgpaScheduleDebounceJob?.cancel()
+        sgpaScheduleDebounceJob = viewModelScope.launch {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
             }
-            QueuedEmailReport(
-                id = UUID.randomUUID().toString(),
-                toEmail = profile.email.trim(),
-                studentName = profile.name.trim(),
-                studentId = profile.studentId.trim(),
-                studentBranch = profile.branch.trim(),
-                reportSubject = defaultSubject,
-                reportHtml = html,
-                triggerLabel = "${year.year.title} Completed",
-                createdAtMillis = System.currentTimeMillis(),
-                pdfAttachment = pdfDataUrl,
-                excelAttachment = excelDataUrl
+            val years = repository.academicYears.first()
+            val profile = studentProfileFlow.value
+            val currentTask = profileStore.loadScheduledEmailTask()
+            val sentSignatures = profileStore.loadSentSgpaSignatures()
+            val nextTask = SilentAutoSendPlanner.reconcileScheduledTask(
+                years = years,
+                profile = profile,
+                currentTask = currentTask,
+                sentSignatures = sentSignatures,
+                nowMillis = System.currentTimeMillis(),
+                preferredYearId = preferredYearId
             )
-        } else {
-            val sem = if (completedSemesterNumber == 2) year.sem2 else year.sem1
-            val (html, pdfDataUrl, excelDataUrl) = withContext(Dispatchers.Default) {
-                val reportHtml = EmailJsReportService.buildSemesterReportHtml(profile, year.year.title, sem)
-                val pdfUrl = runCatching {
-                    EmailJsReportService.toPdfDataUrl(
-                        AcademicPdfExporter.exportCompactSingleSemester(year.year.title, sem)
-                    )
-                }.getOrDefault("")
-                val excelUrl = runCatching {
-                    EmailJsReportService.toExcelDataUrl(
-                        AcademicExcelExporter.exportSingleSemester(year.year.title, sem)
-                    )
-                }.getOrDefault("")
-                Triple(reportHtml, pdfUrl, excelUrl)
-            }
-            QueuedEmailReport(
-                id = UUID.randomUUID().toString(),
-                toEmail = profile.email.trim(),
-                studentName = profile.name.trim(),
-                studentId = profile.studentId.trim(),
-                studentBranch = profile.branch.trim(),
-                reportSubject = defaultSubject,
-                reportHtml = html,
-                triggerLabel = "${year.year.title} • ${sem.semester.label}",
-                createdAtMillis = System.currentTimeMillis(),
-                pdfAttachment = pdfDataUrl,
-                excelAttachment = excelDataUrl
-            )
+            profileStore.saveScheduledEmailTask(nextTask)
         }
-        dispatchOrQueueEmailReport(report, isAutomatic = true)
+    }
+
+    private suspend fun checkAndExecuteScheduledEmailTask() {
+        autoSendMutex.withLock {
+            val task = profileStore.loadScheduledEmailTask() ?: return
+            val now = System.currentTimeMillis()
+            if (now < task.sendAtMillis) return
+
+            val profile = studentProfileFlow.value
+            if (!profile.autoSendEnabled) return
+            val recipient = profile.email.trim()
+            if (recipient.isEmpty() || !recipient.contains("@")) return
+
+            val sentSignatures = profileStore.loadSentSgpaSignatures()
+            if (task.sgpaSignature in sentSignatures) {
+                profileStore.saveScheduledEmailTask(null)
+                return
+            }
+
+            if (!isNetworkAvailableFlow.value) return
+            if (!EmailJsReportService.resolveConfig().isConfigured) return
+
+            val years = repository.academicYears.first()
+            val targetYear = years.firstOrNull { it.year.id == task.yearId }
+            if (targetYear == null) {
+                profileStore.saveScheduledEmailTask(null)
+                return
+            }
+
+            val currentSig = SilentAutoSendPlanner.computeSgpaSignature(
+                targetYear.sem1.semester,
+                targetYear.sem2.semester
+            )
+            if (currentSig == null || currentSig != task.sgpaSignature) {
+                val reconciled = SilentAutoSendPlanner.reconcileScheduledTask(
+                    years = years,
+                    profile = profile,
+                    currentTask = null,
+                    sentSignatures = sentSignatures,
+                    nowMillis = now,
+                    preferredYearId = task.yearId
+                )
+                profileStore.saveScheduledEmailTask(reconciled)
+                return
+            }
+
+            val completedSems = years.filter { it.year.isCompleted }
+                .flatMap { it.semesters }
+                .mapNotNull { it.semester.sgpa }
+            val cgpa = safeAverage(completedSems)
+
+            val (html, pdfDataUrl, excelDataUrl) = withContext(Dispatchers.Default) {
+                val reportHtml = EmailJsReportService.buildYearReportHtml(profile, targetYear, cgpa)
+                val (pdfUrl, excelUrl) = EmailJsReportService.buildSafeAttachments(
+                    pdfGenerator = { AcademicPdfExporter.exportCompactAcademicYear(targetYear) },
+                    excelGenerator = { AcademicExcelExporter.exportAcademicYear(targetYear) }
+                )
+                Triple(reportHtml, pdfUrl, excelUrl)
+            }
+
+            val report = QueuedEmailReport(
+                id = UUID.randomUUID().toString(),
+                toEmail = recipient,
+                studentName = profile.name.trim(),
+                studentId = profile.studentId.trim(),
+                studentBranch = profile.branch.trim(),
+                reportSubject = EmailJsReportService.buildDefaultSubject(profile.name, profile.studentId),
+                reportHtml = html,
+                triggerLabel = "${targetYear.year.title} Scheduled Report",
+                createdAtMillis = now,
+                pdfAttachment = pdfDataUrl,
+                excelAttachment = excelDataUrl
+            )
+
+            when (EmailJsReportService.sendQueuedReport(report)) {
+                is EmailSendResult.Success -> {
+                    profileStore.saveSentSgpaSignatures(sentSignatures + task.sgpaSignature)
+                    profileStore.saveScheduledEmailTask(null)
+                }
+                else -> {
+                    // Keep task pending silently for next reconnect / 60s check without toast spam
+                }
+            }
+        }
     }
 
     private suspend fun dispatchOrQueueEmailReport(
