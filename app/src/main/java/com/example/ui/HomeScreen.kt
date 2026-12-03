@@ -130,7 +130,6 @@ import com.example.ui.theme.TabularNumericStyle
 @Composable
 fun HomeScreen(
     uiState: AcademicUiState,
-    onSelectActiveYear: (Long) -> Unit,
     onOpenNewYearDialog: () -> Unit,
     onOpenResetDialog: () -> Unit,
     onGoToPerformance: () -> Unit,
@@ -172,10 +171,8 @@ fun HomeScreen(
             item(key = "home_header") {
                 StaggeredRevealBox(revealState = uiState.homeRevealState, staggerIndex = 0) {
                     HomeTopHeader(
-                        activeYears = uiState.activeYears,
                         selectedYear = activeYear,
                         showSavedBadge = uiState.showSavedBadge,
-                        onSelectActiveYear = onSelectActiveYear,
                         onOpenNewYearDialog = onOpenNewYearDialog,
                         onOpenResetDialog = onOpenResetDialog
                     )
@@ -492,14 +489,11 @@ private fun StaggeredRevealBox(
 
 @Composable
 private fun HomeTopHeader(
-    activeYears: List<AcademicYearWithSemesters>,
     selectedYear: AcademicYearWithSemesters?,
     showSavedBadge: Boolean,
-    onSelectActiveYear: (Long) -> Unit,
     onOpenNewYearDialog: () -> Unit,
     onOpenResetDialog: () -> Unit
 ) {
-    var yearMenuExpanded by remember { mutableStateOf(false) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -572,96 +566,39 @@ private fun HomeTopHeader(
             }
         }
 
-        // Academic Year Selector + "+ New Year" Button
+        // Active Academic Year Badge/Card + "+ New Year" Button
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Box(modifier = Modifier.weight(1f)) {
-                Surface(
-                    color = PureWhite,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, SlateBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(enabled = activeYears.isNotEmpty()) {
-                            yearMenuExpanded = true
-                        }
-                        .testTag("active_ay_selector")
+            Surface(
+                color = PureWhite,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, SlateBorder),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("active_ay_badge")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.School,
-                                contentDescription = null,
-                                tint = IndigoPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = selectedYear?.year?.title ?: "No Active Year",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = Slate900,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        if (activeYears.isNotEmpty()) {
-                            Icon(
-                                imageVector = Icons.Filled.KeyboardArrowDown,
-                                contentDescription = "Switch Academic Year",
-                                tint = Slate500,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-
-                DropdownMenu(
-                    expanded = yearMenuExpanded,
-                    onDismissRequest = { yearMenuExpanded = false },
-                    modifier = Modifier.background(PureWhite)
-                ) {
-                    activeYears.forEach { ay ->
-                        val isSelected = ay.year.id == selectedYear?.year?.id
-                        DropdownMenuItem(
-                            text = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = ay.year.title,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (isSelected) IndigoPrimary else Slate900
-                                    )
-                                    if (isSelected) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Check,
-                                            contentDescription = null,
-                                            tint = IndigoPrimary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-                            },
-                            onClick = {
-                                yearMenuExpanded = false
-                                onSelectActiveYear(ay.year.id)
-                            }
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Outlined.School,
+                        contentDescription = null,
+                        tint = IndigoPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = selectedYear?.year?.title ?: "No Active Year",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Slate900,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 

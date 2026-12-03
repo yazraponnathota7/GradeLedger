@@ -59,4 +59,25 @@ interface AcademicDao {
 
     @Query("DELETE FROM academic_years")
     suspend fun clearAllAcademicYears()
+
+    @Transaction
+    suspend fun replaceAllAcademicYears(years: List<AcademicYearWithSemesters>) {
+        clearAllAcademicYears()
+        years.forEachIndexed { idx, ay ->
+            val yearId = insertAcademicYear(
+                ay.year.copy(id = 0L, sortOrder = idx)
+            )
+            ay.semesters.forEach { semWithSub ->
+                val semId = insertSemester(
+                    semWithSub.semester.copy(id = 0L, academicYearId = yearId)
+                )
+                val entities = semWithSub.subjects.map { subj ->
+                    subj.copy(id = 0L, semesterId = semId)
+                }
+                if (entities.isNotEmpty()) {
+                    insertSubjects(entities)
+                }
+            }
+        }
+    }
 }

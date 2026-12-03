@@ -1,13 +1,24 @@
 package com.example
 
+import com.example.data.AcademicBackupManager
 import com.example.data.AcademicYearEntity
 import com.example.data.AcademicYearWithSemesters
+import com.example.data.ProfilePreferencesStore
+import com.example.data.QueuedEmailReport
 import com.example.data.SemesterEntity
 import com.example.data.SemesterWithSubjects
+import com.example.data.StudentProfile
 import com.example.data.SubjectEntity
+import com.example.data.computeInitials
 import com.example.data.sanitizeMarkInput
+import com.example.email.DEFAULT_PUBLIC_KEY
+import com.example.email.DEFAULT_SERVICE_ID
+import com.example.email.DEFAULT_TEMPLATE_ID
+import com.example.email.EmailJsConfig
+import com.example.email.EmailJsReportService
 import com.example.export.AcademicExcelExporter
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -107,6 +118,82 @@ class AcademicTrackerUnitTest {
 
         val allSheet = readSheetXml(allBytes)
         assertTrue(allSheet.contains("OVERALL CGPA: 9.26"))
+    }
+
+    @Test
+    fun profileInitials_and_emailJsConfig_behaveAsExpected() {
+        assertEquals("SP", computeInitials("Surya Ponna"))
+        assertEquals("SU", computeInitials("Surya"))
+        assertEquals("ST", computeInitials("  "))
+
+        val defaultCfg = EmailJsReportService.resolveConfig()
+        assertEquals("service_ao1r2xk", defaultCfg.serviceId)
+        assertEquals("template_brtwzor", defaultCfg.templateId)
+        assertEquals("QnJoT2klkv6fryJ0X", defaultCfg.publicKey)
+        assertEquals(DEFAULT_SERVICE_ID, defaultCfg.serviceId)
+        assertEquals(DEFAULT_TEMPLATE_ID, defaultCfg.templateId)
+        assertEquals(DEFAULT_PUBLIC_KEY, defaultCfg.publicKey)
+        assertTrue(defaultCfg.isConfigured)
+        assertFalse(
+            EmailJsConfig(
+                serviceId = "YOUR_SERVICE_ID",
+                templateId = "YOUR_TEMPLATE_ID",
+                publicKey = "YOUR_PUBLIC_KEY"
+            ).isConfigured
+        )
+    }
+
+    @Test
+    fun backupJson_and_outboxQueue_roundTripCleanly() {
+        val profile = StudentProfile(
+            name = "Surya Ponna",
+            studentId = "N210456",
+            branch = "CSE",
+            email = "ponnasurya8@gmail.com",
+            autoSendEnabled = true,
+            emailJsServiceId = "svc_test",
+            emailJsTemplateId = "tpl_test",
+            emailJsPublicKey = "pub_test"
+        )
+        val ay = AcademicYearWithSemesters(
+            year = AcademicYearEntity(id = 1, title = "PUC 1 – 2024-25", isCompleted = true),
+            sem1 = sampleSemester(1, 9.13),
+            sem2 = sampleSemester(2, 9.38)
+        )
+
+        val json = AcademicBackupManager.exportToJson(profile, listOf(ay), exportedAtMillis = 12345L)
+        val restored = AcademicBackupManager.parseFromJson(json).getOrThrow()
+        assertEquals(profile.name, restored.profile.name)
+        assertEquals(profile.studentId, restored.profile.studentId)
+        assertEquals(profile.branch, restored.profile.branch)
+        assertEquals(profile.email, restored.profile.email)
+        assertTrue(restored.profile.autoSendEnabled)
+        assertEquals(1, restored.years.size)
+        assertEquals("PUC 1 – 2024-25", restored.years.first().year.title)
+        assertEquals(3, restored.years.first().sem1.subjects.size)
+
+        val html = EmailJsReportService.buildSemesterReportHtml(profile, ay.year.title, ay.sem1)
+        assertTrue(html.contains("MATHEMATICS"))
+        assertTrue(html.contains("SGPA: 9.13"))
+
+        val queued = listOf(
+            QueuedEmailReport(
+                id = "q1",
+                toEmail = profile.email,
+                studentName = profile.name,
+                studentId = profile.studentId,
+                studentBranch = profile.branch,
+                reportSubject = "Subject",
+                reportHtml = html,
+                triggerLabel = "PUC 1 • SEM-1",
+                createdAtMillis = 999L
+            )
+        )
+        val encodedQueue = ProfilePreferencesStore.encodeOutboxQueue(queued)
+        val decodedQueue = ProfilePreferencesStore.decodeOutboxQueue(encodedQueue)
+        assertEquals(1, decodedQueue.size)
+        assertEquals("PUC 1 • SEM-1", decodedQueue.first().triggerLabel)
+        assertEquals(html, decodedQueue.first().reportHtml)
     }
 
     private fun readSheetXml(xlsxBytes: ByteArray): String {

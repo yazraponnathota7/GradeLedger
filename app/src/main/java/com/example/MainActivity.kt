@@ -28,8 +28,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,6 +52,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -63,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.AcademicBackupManager
 import com.example.data.SubjectEntity
 import com.example.export.AcademicExcelExporter
 import com.example.export.AcademicPdfExporter
@@ -73,6 +80,7 @@ import com.example.ui.AcademicViewModel
 import com.example.ui.AppDestination
 import com.example.ui.HomeScreen
 import com.example.ui.PerformanceScreen
+import com.example.ui.ProfileScreen
 import com.example.ui.SplashPhase
 import com.example.ui.UiEvent
 import com.example.ui.components.ExportActionSheet
@@ -85,6 +93,7 @@ import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.IndigoSoft
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.Slate500
+import com.example.ui.theme.Slate600
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.SlateBackground
 import com.example.ui.theme.SlateBorder
@@ -118,6 +127,8 @@ fun GradeLedgerApp(
     var subjectToRename by remember { mutableStateOf<SubjectEntity?>(null) }
     var pendingExport by remember { mutableStateOf<PendingExportPayload?>(null) }
     var activeSavePayload by remember { mutableStateOf<PendingExportPayload?>(null) }
+    var pendingJsonBackupText by remember { mutableStateOf<String?>(null) }
+    var pendingRestoreConfirmation by remember { mutableStateOf<Pair<String, Int>?>(null) }
 
     val savePdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
@@ -151,6 +162,49 @@ fun GradeLedgerApp(
         }
     }
 
+    val saveJsonBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val jsonText = pendingJsonBackupText
+        pendingJsonBackupText = null
+        if (uri != null && jsonText != null) {
+            coroutineScope.launch {
+                withContext(Dispatchers.IO) {
+                    ExportShareHelper.writeBytesToUri(context, uri, jsonText.toByteArray(Charsets.UTF_8))
+                }
+                snackbarHostState.showSnackbar("JSON backup saved")
+            }
+        }
+    }
+
+    val openJsonBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val rawText = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            input.bufferedReader().readText()
+                        }
+                    }.getOrNull()
+                }
+                if (rawText.isNullOrBlank()) {
+                    snackbarHostState.showSnackbar("Unable to read backup file")
+                } else {
+                    val parsed = AcademicBackupManager.parseFromJson(rawText)
+                    parsed.onSuccess { snapshot ->
+                        pendingRestoreConfirmation = rawText to snapshot.years.size
+                    }.onFailure { err ->
+                        snackbarHostState.showSnackbar(
+                            "Invalid backup JSON: ${err.message ?: "Parse error"}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
             when (event) {
@@ -168,6 +222,10 @@ fun GradeLedgerApp(
     if (uiState.destination == AppDestination.PERFORMANCE) {
         BackHandler {
             viewModel.navigatePerformanceBack()
+        }
+    } else if (uiState.destination == AppDestination.PROFILE) {
+        BackHandler {
+            viewModel.selectDestination(AppDestination.HOME)
         }
     }
 
@@ -208,7 +266,6 @@ fun GradeLedgerApp(
                 if (!isWideScreen) {
                     GradeLedgerBottomBar(
                         currentDestination = uiState.destination,
-                        completedCount = uiState.completedYears.size,
                         onSelectDestination = viewModel::selectDestination
                     )
                 }
@@ -232,7 +289,6 @@ fun GradeLedgerApp(
                     if (isWideScreen) {
                         GradeLedgerNavRail(
                             currentDestination = uiState.destination,
-                            completedCount = uiState.completedYears.size,
                             onSelectDestination = viewModel::selectDestination
                         )
                         VerticalDivider(color = SlateBorder)
@@ -248,7 +304,6 @@ fun GradeLedgerApp(
                             AppDestination.HOME -> {
                                 HomeScreen(
                                     uiState = uiState,
-                                    onSelectActiveYear = viewModel::selectActiveYear,
                                     onOpenNewYearDialog = { showNewYearDialog = true },
                                     onOpenResetDialog = { showResetDialog = true },
                                     onGoToPerformance = {
@@ -277,6 +332,7 @@ fun GradeLedgerApp(
                                     onOpenSemester = viewModel::openPerformanceSemester,
                                     onNavigateBack = viewModel::navigatePerformanceBack,
                                     onReopenYear = viewModel::reopenAcademicYear,
+                                    onDeleteYear = viewModel::deleteAcademicYear,
                                     onOpenResetDialog = { showResetDialog = true },
                                     onExportAllPdf = {
                                         launchExport(
@@ -331,6 +387,29 @@ fun GradeLedgerApp(
                                         ) {
                                             AcademicExcelExporter.exportSingleSemester(yearTitle, sem)
                                         }
+                                    }
+                                )
+                            }
+
+                            AppDestination.PROFILE -> {
+                                ProfileScreen(
+                                    uiState = uiState,
+                                    onSaveProfile = viewModel::saveStudentProfile,
+                                    onToggleAutoSend = viewModel::setAutoSendEmailEnabled,
+                                    onSendCurrentReportNow = viewModel::sendCurrentReportNow,
+                                    onFlushOutboxNow = viewModel::flushOutboxNow,
+                                    onClearOutbox = viewModel::clearOutboxQueue,
+                                    onExportJsonBackup = {
+                                        coroutineScope.launch {
+                                            val json = viewModel.buildJsonBackupContent()
+                                            pendingJsonBackupText = json
+                                            saveJsonBackupLauncher.launch("GradeLedger_Backup.json")
+                                        }
+                                    },
+                                    onRestoreJsonBackup = {
+                                        openJsonBackupLauncher.launch(
+                                            arrayOf("application/json", "text/plain", "*/*")
+                                        )
                                     }
                                 )
                             }
@@ -404,12 +483,49 @@ fun GradeLedgerApp(
             }
         )
     }
+
+    pendingRestoreConfirmation?.let { (jsonText, yearCount) ->
+        AlertDialog(
+            onDismissRequest = { pendingRestoreConfirmation = null },
+            containerColor = PureWhite,
+            title = {
+                Text(
+                    text = "Restore JSON Backup?",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Slate900
+                )
+            },
+            text = {
+                Text(
+                    text = "This will replace current academic records and profile settings with $yearCount academic year${if (yearCount == 1) "" else "s"} from the selected backup.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Slate600
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingRestoreConfirmation = null
+                        viewModel.restoreFromJsonBackup(jsonText)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
+                    modifier = Modifier.testTag("confirm_restore_json_button")
+                ) {
+                    Text("Restore")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRestoreConfirmation = null }) {
+                    Text("Cancel", color = Slate600)
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun GradeLedgerBottomBar(
     currentDestination: AppDestination,
-    completedCount: Int,
     onSelectDestination: (AppDestination) -> Unit
 ) {
     Surface(
@@ -458,9 +574,8 @@ private fun GradeLedgerBottomBar(
                         )
                     },
                     label = {
-                        val suffix = if (completedCount > 0) " ($completedCount)" else ""
                         Text(
-                            text = "Performance$suffix",
+                            text = "Performance",
                             fontWeight = if (currentDestination == AppDestination.PERFORMANCE) FontWeight.Bold else FontWeight.Medium
                         )
                     },
@@ -473,6 +588,31 @@ private fun GradeLedgerBottomBar(
                     ),
                     modifier = Modifier.testTag("nav_performance_tab")
                 )
+
+                NavigationBarItem(
+                    selected = currentDestination == AppDestination.PROFILE,
+                    onClick = { onSelectDestination(AppDestination.PROFILE) },
+                    icon = {
+                        Icon(
+                            imageVector = if (currentDestination == AppDestination.PROFILE) Icons.Filled.Person else Icons.Outlined.Person,
+                            contentDescription = "Profile"
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = "Profile",
+                            fontWeight = if (currentDestination == AppDestination.PROFILE) FontWeight.Bold else FontWeight.Medium
+                        )
+                    },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = IndigoPrimary,
+                        selectedTextColor = IndigoPrimary,
+                        indicatorColor = IndigoSoft,
+                        unselectedIconColor = Slate500,
+                        unselectedTextColor = Slate500
+                    ),
+                    modifier = Modifier.testTag("nav_profile_tab")
+                )
             }
         }
     }
@@ -481,7 +621,6 @@ private fun GradeLedgerBottomBar(
 @Composable
 private fun GradeLedgerNavRail(
     currentDestination: AppDestination,
-    completedCount: Int,
     onSelectDestination: (AppDestination) -> Unit
 ) {
     NavigationRail(
@@ -520,10 +659,7 @@ private fun GradeLedgerNavRail(
                     contentDescription = "Performance"
                 )
             },
-            label = {
-                val suffix = if (completedCount > 0) " ($completedCount)" else ""
-                Text("Performance$suffix")
-            },
+            label = { Text("Performance") },
             colors = NavigationRailItemDefaults.colors(
                 selectedIconColor = IndigoPrimary,
                 selectedTextColor = IndigoPrimary,
@@ -532,6 +668,26 @@ private fun GradeLedgerNavRail(
                 unselectedTextColor = Slate500
             ),
             modifier = Modifier.testTag("rail_performance_tab")
+        )
+        Spacer(Modifier.height(10.dp))
+        NavigationRailItem(
+            selected = currentDestination == AppDestination.PROFILE,
+            onClick = { onSelectDestination(AppDestination.PROFILE) },
+            icon = {
+                Icon(
+                    imageVector = if (currentDestination == AppDestination.PROFILE) Icons.Filled.Person else Icons.Outlined.Person,
+                    contentDescription = "Profile"
+                )
+            },
+            label = { Text("Profile") },
+            colors = NavigationRailItemDefaults.colors(
+                selectedIconColor = IndigoPrimary,
+                selectedTextColor = IndigoPrimary,
+                indicatorColor = IndigoSoft,
+                unselectedIconColor = Slate500,
+                unselectedTextColor = Slate500
+            ),
+            modifier = Modifier.testTag("rail_profile_tab")
         )
     }
 }

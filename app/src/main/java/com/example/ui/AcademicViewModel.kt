@@ -1,17 +1,27 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AcademicBackupManager
 import com.example.data.AcademicDatabase
 import com.example.data.AcademicRepository
 import com.example.data.AcademicYearEntity
 import com.example.data.AcademicYearWithSemesters
 import com.example.data.ConfirmSgpaResult
 import com.example.data.ExamTab
+import com.example.data.ProfilePreferencesStore
+import com.example.data.QueuedEmailReport
 import com.example.data.SemesterEntity
 import com.example.data.SemesterWithSubjects
+import com.example.data.StudentProfile
 import com.example.data.SubjectEntity
+import com.example.email.EmailJsReportService
+import com.example.email.EmailSendResult
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -21,12 +31,17 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.UUID
 
 enum class AppDestination {
     HOME,
-    PERFORMANCE
+    PERFORMANCE,
+    PROFILE
 }
 
 enum class SplashPhase {
@@ -72,7 +87,11 @@ data class AcademicUiState(
     val selectedPerformanceSemesterNumber: Int? = null,
     val showSavedBadge: Boolean = false,
     val cgpa: Double? = null,
-    val completedSemesterCount: Int = 0
+    val completedSemesterCount: Int = 0,
+    val studentProfile: StudentProfile = StudentProfile(),
+    val emailOutboxQueue: List<QueuedEmailReport> = emptyList(),
+    val isSendingEmail: Boolean = false,
+    val isNetworkAvailable: Boolean = true
 ) {
     val currentActiveYear: AcademicYearWithSemesters?
         get() = activeYears.firstOrNull { it.year.id == selectedActiveYearId }
@@ -102,6 +121,10 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         AcademicDatabase.getInstance(application).academicDao()
     )
 
+    private val profileStore = ProfilePreferencesStore(application)
+    private val connectivityManager =
+        application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
     private val destinationFlow = MutableStateFlow(AppDestination.HOME)
     private val selectedActiveYearIdFlow = MutableStateFlow<Long?>(null)
     private val selectedSemesterNumberFlow = MutableStateFlow(1)
@@ -117,12 +140,20 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         if (SplashSessionState.hasPlayedInSession) HomeRevealState.SETTLED else HomeRevealState.WAITING_FOR_SPLASH
     )
 
+    private val studentProfileFlow = MutableStateFlow(profileStore.loadProfile())
+    private val outboxQueueFlow = MutableStateFlow(profileStore.loadOutboxQueue())
+    private val isSendingEmailFlow = MutableStateFlow(false)
+    private val isNetworkAvailableFlow = MutableStateFlow(checkCurrentInternetAvailable())
+
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
+    private val outboxMutex = Mutex()
     private var savedBadgeJob: Job? = null
     private var settleRevealJob: Job? = null
     private var autoSelectedInitialSemester = false
+    private var latestAllYears: List<AcademicYearWithSemesters> = emptyList()
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private data class NavSelectionState(
         val destination: AppDestination,
@@ -131,6 +162,20 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         val selectedExamTab: ExamTab,
         val selectedPerfYearId: Long?,
         val selectedPerfSemNumber: Int?
+    )
+
+    private data class UiMetaSlice(
+        val showSavedBadge: Boolean,
+        val isSeeded: Boolean,
+        val splashPhase: SplashPhase,
+        val homeRevealState: HomeRevealState
+    )
+
+    private data class ProfileEmailSlice(
+        val profile: StudentProfile,
+        val outbox: List<QueuedEmailReport>,
+        val isSending: Boolean,
+        val isOnline: Boolean
     )
 
     private val navSelectionFlow = combine(
@@ -150,13 +195,41 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
+    private val metaSliceFlow = combine(
+        showSavedBadgeFlow,
+        isSeededFlow,
+        splashPhaseFlow,
+        homeRevealStateFlow
+    ) { savedBadge, seeded, splashPhase, revealState ->
+        UiMetaSlice(
+            showSavedBadge = savedBadge,
+            isSeeded = seeded,
+            splashPhase = splashPhase,
+            homeRevealState = revealState
+        )
+    }
+
+    private val profileEmailSliceFlow = combine(
+        studentProfileFlow,
+        outboxQueueFlow,
+        isSendingEmailFlow,
+        isNetworkAvailableFlow
+    ) { profile, outbox, isSending, isOnline ->
+        ProfileEmailSlice(
+            profile = profile,
+            outbox = outbox,
+            isSending = isSending,
+            isOnline = isOnline
+        )
+    }
+
     val uiState: StateFlow<AcademicUiState> = combine(
         repository.academicYears,
         navSelectionFlow,
-        showSavedBadgeFlow,
-        isSeededFlow,
-        combine(splashPhaseFlow, homeRevealStateFlow) { s, h -> s to h }
-    ) { allYears, nav, savedBadge, seeded, splashPair ->
+        metaSliceFlow,
+        profileEmailSliceFlow
+    ) { allYears, nav, meta, emailSlice ->
+        latestAllYears = allYears
         val active = allYears.filter { !it.year.isCompleted }
         val completed = allYears.filter { it.year.isCompleted }
 
@@ -189,9 +262,9 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         }
 
         AcademicUiState(
-            isLoading = !seeded,
-            splashPhase = splashPair.first,
-            homeRevealState = splashPair.second,
+            isLoading = !meta.isSeeded,
+            splashPhase = meta.splashPhase,
+            homeRevealState = meta.homeRevealState,
             destination = nav.destination,
             activeYears = active,
             completedYears = completed,
@@ -200,9 +273,13 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
             selectedExamTab = nav.selectedExamTab,
             selectedPerformanceYearId = resolvedPerfYearId,
             selectedPerformanceSemesterNumber = resolvedPerfSemNum,
-            showSavedBadge = savedBadge,
+            showSavedBadge = meta.showSavedBadge,
             cgpa = calculatedCgpa,
-            completedSemesterCount = completedSems.size
+            completedSemesterCount = completedSems.size,
+            studentProfile = emailSlice.profile,
+            emailOutboxQueue = emailSlice.outbox,
+            isSendingEmail = emailSlice.isSending,
+            isNetworkAvailable = emailSlice.isOnline
         )
     }.stateIn(
         scope = viewModelScope,
@@ -215,6 +292,46 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
             repository.ensureSeededIfEmpty()
             isSeededFlow.value = true
         }
+        registerNetworkObserver()
+        if (isNetworkAvailableFlow.value && outboxQueueFlow.value.isNotEmpty()) {
+            viewModelScope.launch {
+                flushEmailOutboxQueue(showFeedbackWhenEmpty = false)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        networkCallback?.let { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+    }
+
+    private fun checkCurrentInternetAvailable(): Boolean {
+        val cm = connectivityManager ?: return false
+        val activeNetwork = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun registerNetworkObserver() {
+        val cm = connectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                isNetworkAvailableFlow.value = true
+                if (outboxQueueFlow.value.isNotEmpty()) {
+                    viewModelScope.launch {
+                        flushEmailOutboxQueue(showFeedbackWhenEmpty = false)
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                isNetworkAvailableFlow.value = checkCurrentInternetAvailable()
+            }
+        }
+        networkCallback = callback
+        runCatching { cm.registerDefaultNetworkCallback(callback) }
     }
 
     private fun triggerSavedIndicator() {
@@ -413,6 +530,11 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
                             isSuccess = true
                         )
                     )
+                    maybeAutoSendOnCompletion(
+                        yearId = year.id,
+                        completedSemesterNumber = semester.semesterNumber,
+                        isYearCompleted = false
+                    )
                 }
                 is ConfirmSgpaResult.YearCompleted -> {
                     triggerSavedIndicator()
@@ -424,6 +546,11 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
                             "Academic Year Completed! Moved to Performance",
                             isSuccess = true
                         )
+                    )
+                    maybeAutoSendOnCompletion(
+                        yearId = year.id,
+                        completedSemesterNumber = semester.semesterNumber,
+                        isYearCompleted = true
                     )
                 }
             }
@@ -461,6 +588,270 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
             selectedPerfSemNumberFlow.value = null
             triggerSavedIndicator()
             _events.tryEmit(UiEvent.ShowMessage("Sample data restored", isSuccess = true))
+        }
+    }
+
+    fun saveStudentProfile(name: String, studentId: String, branch: String, email: String) {
+        val updated = studentProfileFlow.value.copy(
+            name = name.trim(),
+            studentId = studentId.trim(),
+            branch = branch.trim(),
+            email = email.trim()
+        )
+        profileStore.saveProfile(updated)
+        studentProfileFlow.value = updated
+        triggerSavedIndicator()
+        _events.tryEmit(UiEvent.ShowMessage("Profile saved", isSuccess = true))
+    }
+
+    fun setAutoSendEmailEnabled(enabled: Boolean) {
+        val updated = studentProfileFlow.value.copy(autoSendEnabled = enabled)
+        profileStore.saveProfile(updated)
+        studentProfileFlow.value = updated
+        triggerSavedIndicator()
+    }
+
+    fun sendCurrentReportNow() {
+        viewModelScope.launch {
+            val profile = studentProfileFlow.value
+            val years = latestAllYears.ifEmpty { repository.academicYears.first() }
+            val completedSems = years.filter { it.year.isCompleted }
+                .flatMap { it.semesters }
+                .mapNotNull { it.semester.sgpa }
+            val cgpa = if (completedSems.isNotEmpty()) completedSems.average() else null
+            val html = EmailJsReportService.buildFullReportHtml(profile, years, cgpa)
+            val report = QueuedEmailReport(
+                id = UUID.randomUUID().toString(),
+                toEmail = profile.email.trim(),
+                studentName = profile.name.trim(),
+                studentId = profile.studentId.trim(),
+                studentBranch = profile.branch.trim(),
+                reportSubject = "GradeLedger Academic Report — ${profile.name.ifBlank { "Student" }}",
+                reportHtml = html,
+                triggerLabel = "Manual Report",
+                createdAtMillis = System.currentTimeMillis()
+            )
+            dispatchOrQueueEmailReport(report, isAutomatic = false)
+        }
+    }
+
+    fun flushOutboxNow() {
+        viewModelScope.launch {
+            flushEmailOutboxQueue(showFeedbackWhenEmpty = true)
+        }
+    }
+
+    fun clearOutboxQueue() {
+        outboxQueueFlow.value = emptyList()
+        profileStore.saveOutboxQueue(emptyList())
+        _events.tryEmit(UiEvent.ShowMessage("Outbox queue cleared"))
+    }
+
+    private suspend fun maybeAutoSendOnCompletion(
+        yearId: Long,
+        completedSemesterNumber: Int,
+        isYearCompleted: Boolean
+    ) {
+        val profile = studentProfileFlow.value
+        if (!profile.autoSendEnabled) return
+
+        val years = repository.academicYears.first()
+        val year = years.firstOrNull { it.year.id == yearId } ?: return
+        val completedSems = years.filter { it.year.isCompleted }
+            .flatMap { it.semesters }
+            .mapNotNull { it.semester.sgpa }
+        val cgpa = if (completedSems.isNotEmpty()) completedSems.average() else null
+
+        val report = if (isYearCompleted) {
+            QueuedEmailReport(
+                id = UUID.randomUUID().toString(),
+                toEmail = profile.email.trim(),
+                studentName = profile.name.trim(),
+                studentId = profile.studentId.trim(),
+                studentBranch = profile.branch.trim(),
+                reportSubject = "${year.year.title} Completed — Academic Report",
+                reportHtml = EmailJsReportService.buildYearReportHtml(profile, year, cgpa),
+                triggerLabel = "${year.year.title} Completed",
+                createdAtMillis = System.currentTimeMillis()
+            )
+        } else {
+            val sem = if (completedSemesterNumber == 2) year.sem2 else year.sem1
+            QueuedEmailReport(
+                id = UUID.randomUUID().toString(),
+                toEmail = profile.email.trim(),
+                studentName = profile.name.trim(),
+                studentId = profile.studentId.trim(),
+                studentBranch = profile.branch.trim(),
+                reportSubject = "${year.year.title} ${sem.semester.label} Completed — SGPA Report",
+                reportHtml = EmailJsReportService.buildSemesterReportHtml(profile, year.year.title, sem),
+                triggerLabel = "${year.year.title} • ${sem.semester.label}",
+                createdAtMillis = System.currentTimeMillis()
+            )
+        }
+        dispatchOrQueueEmailReport(report, isAutomatic = true)
+    }
+
+    private suspend fun dispatchOrQueueEmailReport(
+        report: QueuedEmailReport,
+        isAutomatic: Boolean
+    ) {
+        val profile = studentProfileFlow.value
+        if (report.toEmail.isBlank() || !report.toEmail.contains("@")) {
+            _events.tryEmit(
+                UiEvent.ShowMessage("Add a valid email in Profile to send reports")
+            )
+            return
+        }
+
+        if (!isNetworkAvailableFlow.value) {
+            enqueueOutboxReport(report.copy(lastError = "Waiting for internet connection"))
+            _events.tryEmit(
+                UiEvent.ShowMessage("Offline: Email report queued in outbox")
+            )
+            return
+        }
+
+        val config = EmailJsReportService.resolveConfig()
+        if (!config.isConfigured) {
+            _events.tryEmit(
+                UiEvent.ShowMessage(
+                    if (isAutomatic) {
+                        "Auto-send skipped: EmailJS credentials not configured"
+                    } else {
+                        "EmailJS service credentials are not configured"
+                    }
+                )
+            )
+            return
+        }
+
+        isSendingEmailFlow.value = true
+        try {
+            when (val result = EmailJsReportService.sendQueuedReport(report)) {
+                is EmailSendResult.Success -> {
+                    _events.tryEmit(
+                        UiEvent.ShowMessage(
+                            "Email report sent to ${report.toEmail}",
+                            isSuccess = true
+                        )
+                    )
+                }
+                is EmailSendResult.NetworkFailure -> {
+                    enqueueOutboxReport(report.copy(lastError = result.reason))
+                    _events.tryEmit(
+                        UiEvent.ShowMessage("No internet: Report queued in outbox")
+                    )
+                }
+                is EmailSendResult.NotConfigured -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.reason))
+                }
+                is EmailSendResult.ApiFailure -> {
+                    _events.tryEmit(UiEvent.ShowMessage("Email failed: ${result.reason}"))
+                }
+            }
+        } finally {
+            isSendingEmailFlow.value = false
+        }
+    }
+
+    private fun enqueueOutboxReport(report: QueuedEmailReport) {
+        val next = outboxQueueFlow.value + report
+        outboxQueueFlow.value = next
+        profileStore.saveOutboxQueue(next)
+    }
+
+    private suspend fun flushEmailOutboxQueue(showFeedbackWhenEmpty: Boolean) {
+        outboxMutex.withLock {
+            val current = outboxQueueFlow.value
+            if (current.isEmpty()) {
+                if (showFeedbackWhenEmpty) {
+                    _events.tryEmit(UiEvent.ShowMessage("Outbox queue is empty"))
+                }
+                return
+            }
+
+            if (!EmailJsReportService.resolveConfig().isConfigured) {
+                if (showFeedbackWhenEmpty) {
+                    _events.tryEmit(
+                        UiEvent.ShowMessage("EmailJS service credentials are not configured")
+                    )
+                }
+                return
+            }
+
+            isSendingEmailFlow.value = true
+            var sentCount = 0
+            val remaining = mutableListOf<QueuedEmailReport>()
+            try {
+                for (index in current.indices) {
+                    val item = current[index]
+                    when (val result = EmailJsReportService.sendQueuedReport(item)) {
+                        is EmailSendResult.Success -> sentCount++
+                        is EmailSendResult.NetworkFailure -> {
+                            remaining.add(item.copy(lastError = result.reason))
+                            remaining.addAll(current.drop(index + 1))
+                            break
+                        }
+                        is EmailSendResult.NotConfigured -> {
+                            remaining.add(item.copy(lastError = result.reason))
+                            remaining.addAll(current.drop(index + 1))
+                            break
+                        }
+                        is EmailSendResult.ApiFailure -> {
+                            remaining.add(item.copy(lastError = result.reason))
+                        }
+                    }
+                }
+                outboxQueueFlow.value = remaining
+                profileStore.saveOutboxQueue(remaining)
+                if (sentCount > 0) {
+                    _events.tryEmit(
+                        UiEvent.ShowMessage(
+                            "Sent $sentCount queued email report${if (sentCount > 1) "s" else ""}",
+                            isSuccess = true
+                        )
+                    )
+                } else if (showFeedbackWhenEmpty && remaining.isNotEmpty()) {
+                    _events.tryEmit(
+                        UiEvent.ShowMessage(remaining.first().lastError ?: "Unable to send queued reports")
+                    )
+                }
+            } finally {
+                isSendingEmailFlow.value = false
+            }
+        }
+    }
+
+    suspend fun buildJsonBackupContent(): String {
+        val years = repository.academicYears.first()
+        return AcademicBackupManager.exportToJson(studentProfileFlow.value, years)
+    }
+
+    fun restoreFromJsonBackup(jsonText: String) {
+        viewModelScope.launch {
+            val parsed = AcademicBackupManager.parseFromJson(jsonText)
+            parsed.onSuccess { snapshot ->
+                profileStore.saveProfile(snapshot.profile)
+                studentProfileFlow.value = snapshot.profile
+                repository.restoreAcademicYears(snapshot.years)
+                autoSelectedInitialSemester = false
+                selectedActiveYearIdFlow.value = null
+                selectedSemesterNumberFlow.value = 1
+                selectedExamTabFlow.value = ExamTab.MID_1
+                selectedPerfYearIdFlow.value = null
+                selectedPerfSemNumberFlow.value = null
+                triggerSavedIndicator()
+                _events.tryEmit(
+                    UiEvent.ShowMessage(
+                        "Restored ${snapshot.years.size} academic year${if (snapshot.years.size == 1) "" else "s"} from backup",
+                        isSuccess = true
+                    )
+                )
+            }.onFailure { err ->
+                _events.tryEmit(
+                    UiEvent.ShowMessage("Invalid backup JSON: ${err.message ?: "Parse error"}")
+                )
+            }
         }
     }
 }

@@ -175,4 +175,10 @@ class AcademicRepository(private val dao: AcademicDao) {
     suspend fun reopenAcademicYear(yearId: Long) {
         dao.setAcademicYearCompleted(yearId, false)
     }
+
+    suspend fun restoreAcademicYears(years: List<AcademicYearWithSemesters>) {
+        seedMutex.withLock {
+            dao.replaceAllAcademicYears(years)
+        }
+    }
 }

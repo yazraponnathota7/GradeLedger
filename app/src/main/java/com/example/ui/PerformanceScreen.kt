@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.EmojiEvents
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.MoreVert
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.School
 import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.TableChart
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -78,7 +80,6 @@ import com.example.data.formatNumberClean
 import com.example.ui.components.AppLogoBadge
 import com.example.ui.components.ExecutiveCard
 import com.example.ui.components.SavedStatusPill
-import com.example.ui.components.StatusBadge
 import com.example.ui.theme.AmberDark
 import com.example.ui.theme.AmberSoft
 import com.example.ui.theme.AmberSoftBorder
@@ -129,6 +130,7 @@ fun PerformanceScreen(
     onOpenSemester: (Int) -> Unit,
     onNavigateBack: () -> Unit,
     onReopenYear: (Long) -> Unit,
+    onDeleteYear: (Long) -> Unit,
     onOpenResetDialog: () -> Unit,
     onExportAllPdf: () -> Unit,
     onExportAllExcel: () -> Unit,
@@ -188,6 +190,7 @@ fun PerformanceScreen(
                     PerformanceYearsListLevel(
                         uiState = uiState,
                         onOpenYear = onOpenYear,
+                        onDeleteYear = onDeleteYear,
                         onOpenResetDialog = onOpenResetDialog,
                         onExportAllPdf = onExportAllPdf,
                         onExportAllExcel = onExportAllExcel
@@ -229,11 +232,13 @@ fun PerformanceScreen(
 private fun PerformanceYearsListLevel(
     uiState: AcademicUiState,
     onOpenYear: (Long) -> Unit,
+    onDeleteYear: (Long) -> Unit,
     onOpenResetDialog: () -> Unit,
     onExportAllPdf: () -> Unit,
     onExportAllExcel: () -> Unit
 ) {
     var moreMenuExpanded by remember { mutableStateOf(false) }
+    var yearPendingDelete by remember { mutableStateOf<AcademicYearWithSemesters?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -365,7 +370,8 @@ private fun PerformanceYearsListLevel(
             ) { ay ->
                 CompactCompletedYearCard(
                     year = ay,
-                    onClick = { onOpenYear(ay.year.id) }
+                    onClick = { onOpenYear(ay.year.id) },
+                    onDeleteClick = { yearPendingDelete = ay }
                 )
             }
         }
@@ -374,12 +380,51 @@ private fun PerformanceYearsListLevel(
             Spacer(modifier = Modifier.height(12.dp))
         }
     }
+
+    yearPendingDelete?.let { targetYear ->
+        AlertDialog(
+            onDismissRequest = { yearPendingDelete = null },
+            containerColor = PureWhite,
+            title = {
+                Text(
+                    text = "Delete ${targetYear.year.title}?",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Slate900
+                )
+            },
+            text = {
+                Text(
+                    text = "Delete ${targetYear.year.title}? This will remove its marks from your Cumulative GPA.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Slate600
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        yearPendingDelete = null
+                        onDeleteYear(targetYear.year.id)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RoseError),
+                    modifier = Modifier.testTag("confirm_delete_completed_year_${targetYear.year.id}")
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { yearPendingDelete = null }) {
+                    Text("Cancel", color = Slate600)
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun CompactCompletedYearCard(
     year: AcademicYearWithSemesters,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onDeleteClick: () -> Unit
 ) {
     val s1 = year.sem1.semester.sgpa
     val s2 = year.sem2.semester.sgpa
@@ -399,7 +444,7 @@ private fun CompactCompletedYearCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 16.dp),
+                .padding(start = 16.dp, end = 10.dp, top = 16.dp, bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -456,14 +501,30 @@ private fun CompactCompletedYearCard(
                 }
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(4.dp))
 
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                contentDescription = "Open ${year.year.title}",
-                tint = Slate400,
-                modifier = Modifier.size(24.dp)
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onDeleteClick,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("delete_completed_year_${year.year.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = "Delete ${year.year.title}",
+                        tint = Slate400,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Open ${year.year.title}",
+                    tint = Slate400,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
         }
     }
 }
@@ -510,20 +571,18 @@ private fun PerformanceYearDetailLevel(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = year.year.title,
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    color = Slate900,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                StatusBadge(isCompleted = true)
-                            }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text(
+                                text = year.year.title,
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = Slate900,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             if (yearGpa != null) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
