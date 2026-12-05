@@ -81,6 +81,48 @@ class ProfilePreferencesStore(context: Context) {
             .apply()
     }
 
+    fun loadCalculatorInputs(): Map<Long, CalculatorSubjectInput> {
+        return runCatching {
+            val raw = prefs.getString(KEY_CALCULATOR_INPUTS, null) ?: return emptyMap()
+            decodeCalculatorInputs(raw)
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveCalculatorInputs(inputs: Map<Long, CalculatorSubjectInput>) {
+        prefs.edit()
+            .putString(KEY_CALCULATOR_INPUTS, encodeCalculatorInputs(inputs))
+            .apply()
+    }
+
+    fun isLocalMigrationConsumed(): Boolean {
+        return runCatching {
+            prefs.getBoolean(KEY_MIGRATION_CONSUMED, false)
+        }.getOrDefault(false)
+    }
+
+    fun setLocalMigrationConsumed(consumed: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_MIGRATION_CONSUMED, consumed)
+            .apply()
+    }
+
+    fun clearUserSessionData() {
+        prefs.edit()
+            .remove(KEY_NAME)
+            .remove(KEY_STUDENT_ID)
+            .remove(KEY_BRANCH)
+            .remove(KEY_EMAIL)
+            .remove(KEY_AUTO_SEND)
+            .remove(KEY_SERVICE_ID)
+            .remove(KEY_TEMPLATE_ID)
+            .remove(KEY_PUBLIC_KEY)
+            .remove(KEY_EMAIL_OUTBOX_QUEUE)
+            .remove(KEY_SCHEDULED_EMAIL_TASK)
+            .remove(KEY_SENT_SGPA_SIGNATURES)
+            .remove(KEY_CALCULATOR_INPUTS)
+            .apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "grade_ledger_profile_prefs"
         private const val KEY_NAME = "student_name"
@@ -94,6 +136,8 @@ class ProfilePreferencesStore(context: Context) {
         const val KEY_EMAIL_OUTBOX_QUEUE = "email_outbox_queue"
         const val KEY_SCHEDULED_EMAIL_TASK = "scheduled_email_task"
         const val KEY_SENT_SGPA_SIGNATURES = "sent_sgpa_signatures"
+        const val KEY_CALCULATOR_INPUTS = "calculator_subject_inputs"
+        const val KEY_MIGRATION_CONSUMED = "local_cloud_migration_consumed"
 
         internal fun encodeOutboxQueue(queue: List<QueuedEmailReport>): String {
             val rows = queue.map { item ->
@@ -177,6 +221,39 @@ class ProfilePreferencesStore(context: Context) {
                 val list = SimpleJson.parse(raw) as? List<*> ?: return emptyList()
                 list.mapNotNull { (it as? String)?.takeIf { s -> s.isNotBlank() } }.distinct()
             }.getOrDefault(emptyList())
+        }
+
+        internal fun encodeCalculatorInputs(inputs: Map<Long, CalculatorSubjectInput>): String {
+            val map = linkedMapOf<String, Any?>()
+            inputs.forEach { (subjectId, entry) ->
+                if (entry.creditsText.isNotBlank() || entry.grade.isNotBlank()) {
+                    map[subjectId.toString()] = linkedMapOf<String, Any?>(
+                        "credits" to entry.creditsText,
+                        "grade" to entry.grade
+                    )
+                }
+            }
+            return SimpleJson.stringify(map, indent = 0)
+        }
+
+        internal fun decodeCalculatorInputs(raw: String): Map<Long, CalculatorSubjectInput> {
+            return runCatching {
+                val parsed = SimpleJson.parse(raw) as? Map<*, *> ?: return emptyMap()
+                val result = linkedMapOf<Long, CalculatorSubjectInput>()
+                parsed.forEach { (key, value) ->
+                    val subjectId = key?.toString()?.toLongOrNull() ?: return@forEach
+                    val entryMap = value as? Map<*, *> ?: return@forEach
+                    val creditsText = (entryMap["credits"] as? String).orEmpty()
+                    val grade = (entryMap["grade"] as? String).orEmpty()
+                    if (creditsText.isNotBlank() || grade.isNotBlank()) {
+                        result[subjectId] = CalculatorSubjectInput(
+                            creditsText = creditsText,
+                            grade = grade
+                        )
+                    }
+                }
+                result
+            }.getOrDefault(emptyMap())
         }
     }
 }

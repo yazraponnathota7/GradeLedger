@@ -80,4 +80,34 @@ interface AcademicDao {
             }
         }
     }
+
+    @Transaction
+    suspend fun replaceAllAcademicYearsPreservingIds(years: List<AcademicYearWithSemesters>) {
+        clearAllAcademicYears()
+        years.forEachIndexed { idx, ay ->
+            val yearId = insertAcademicYear(
+                ay.year.copy(
+                    id = ay.year.id.takeIf { it > 0L } ?: 0L,
+                    sortOrder = idx
+                )
+            )
+            ay.semesters.forEach { semWithSub ->
+                val semId = insertSemester(
+                    semWithSub.semester.copy(
+                        id = semWithSub.semester.id.takeIf { it > 0L } ?: 0L,
+                        academicYearId = yearId
+                    )
+                )
+                val entities = semWithSub.subjects.map { subj ->
+                    subj.copy(
+                        id = subj.id.takeIf { it > 0L } ?: 0L,
+                        semesterId = semId
+                    )
+                }
+                if (entities.isNotEmpty()) {
+                    insertSubjects(entities)
+                }
+            }
+        }
+    }
 }

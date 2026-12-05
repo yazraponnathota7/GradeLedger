@@ -180,4 +180,16 @@ class AcademicRepository(private val dao: AcademicDao) {
             dao.replaceAllAcademicYears(years)
         }
     }
+
+    suspend fun syncCloudAcademicYears(years: List<AcademicYearWithSemesters>) {
+        seedMutex.withLock {
+            dao.replaceAllAcademicYearsPreservingIds(years)
+        }
+    }
+
+    suspend fun clearAllData() {
+        seedMutex.withLock {
+            dao.clearAllAcademicYears()
+        }
+    }
 }

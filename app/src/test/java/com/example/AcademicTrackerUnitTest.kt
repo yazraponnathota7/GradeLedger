@@ -3,14 +3,18 @@ package com.example
 import com.example.data.AcademicBackupManager
 import com.example.data.AcademicYearEntity
 import com.example.data.AcademicYearWithSemesters
+import com.example.data.CalculatorSubjectInput
+import com.example.data.FirestoreWorkspaceRepository
 import com.example.data.ProfilePreferencesStore
 import com.example.data.QueuedEmailReport
 import com.example.data.SemesterEntity
 import com.example.data.SemesterWithSubjects
+import com.example.data.SgpaCalculatorEngine
 import com.example.data.SilentAutoSendPlanner
 import com.example.data.StudentProfile
 import com.example.data.SubjectEntity
 import com.example.data.computeInitials
+import com.example.data.formatCalculatorSgpa
 import com.example.data.formatGpa
 import com.example.data.formatNumberClean
 import com.example.data.safeAverage
@@ -399,6 +403,166 @@ class AcademicTrackerUnitTest {
         )
         assertEquals("", fallbackPdf)
         assertEquals("", fallbackExcel)
+    }
+
+    @Test
+    fun sgpaCalculator_handlesProgressionWeightedMathAndPersistence() {
+        // Empty state when no active academic year exists
+        assertNull(SgpaCalculatorEngine.resolveActiveTarget(emptyList()))
+
+        val completedOnly = AcademicYearWithSemesters(
+            year = AcademicYearEntity(id = 1, title = "PUC 1", isCompleted = true),
+            sem1 = sampleSemester(1, 9.1),
+            sem2 = sampleSemester(2, 9.2)
+        )
+        assertNull(SgpaCalculatorEngine.resolveActiveTarget(listOf(completedOnly)))
+
+        // Sem 1 active -> shows Sem 1 Theory + Lab
+        val sem1Only = SemesterWithSubjects(
+            semester = SemesterEntity(id = 101, academicYearId = 2L, semesterNumber = 1, isCompleted = false),
+            subjects = listOf(
+                SubjectEntity(id = 11, semesterId = 101, name = "DS", isLab = false, sortOrder = 0),
+                SubjectEntity(id = 12, semesterId = 101, name = "DS LAB", isLab = true, sortOrder = 0)
+            )
+        )
+        val sem2Empty = SemesterWithSubjects(
+            semester = SemesterEntity(id = 102, academicYearId = 2L, semesterNumber = 2, isCompleted = false),
+            subjects = emptyList()
+        )
+        val activeYearSem1 = AcademicYearWithSemesters(
+            year = AcademicYearEntity(id = 2, title = "E1 – 2026-27", isCompleted = false),
+            sem1 = sem1Only,
+            sem2 = sem2Empty
+        )
+        val target1 = SgpaCalculatorEngine.resolveActiveTarget(listOf(activeYearSem1))
+        assertNotNull(target1)
+        assertEquals(1, target1!!.semester.semester.semesterNumber)
+        assertEquals(2, target1.subjects.size)
+        assertEquals("E1 – 2026-27 • Semester 1", target1.headerLabel)
+
+        // Sem 1 SGPA entered & Sem 2 subjects added -> automatically switches to Sem 2
+        val sem1WithSgpa = sem1Only.copy(
+            semester = sem1Only.semester.copy(sgpaText = "9.10", sgpa = 9.10, isCompleted = true)
+        )
+        val sem2WithSubjects = sem2Empty.copy(
+            subjects = listOf(
+                SubjectEntity(id = 21, semesterId = 102, name = "DBMS", isLab = false, sortOrder = 0),
+                SubjectEntity(id = 22, semesterId = 102, name = "DBMS LAB", isLab = true, sortOrder = 0)
+            )
+        )
+        val activeYearSem2 = activeYearSem1.copy(sem1 = sem1WithSgpa, sem2 = sem2WithSubjects)
+        val target2 = SgpaCalculatorEngine.resolveActiveTarget(listOf(activeYearSem2))
+        assertNotNull(target2)
+        assertEquals(2, target2!!.semester.semester.semesterNumber)
+        assertEquals(listOf(21L, 22L), target2.subjects.map { it.id })
+
+        // Grade point scale verification
+        assertEquals(10, SgpaCalculatorEngine.gradeToPoints("Ex"))
+        assertEquals(9, SgpaCalculatorEngine.gradeToPoints("A"))
+        assertEquals(8, SgpaCalculatorEngine.gradeToPoints("B"))
+        assertEquals(7, SgpaCalculatorEngine.gradeToPoints("C"))
+        assertEquals(6, SgpaCalculatorEngine.gradeToPoints("D"))
+        assertEquals(5, SgpaCalculatorEngine.gradeToPoints("E"))
+        assertEquals(0, SgpaCalculatorEngine.gradeToPoints("R"))
+        assertNull(SgpaCalculatorEngine.gradeToPoints("Z"))
+
+        // Division-by-zero / incomplete row safety
+        val zeroSummary = SgpaCalculatorEngine.calculate(target2.subjects, emptyMap())
+        assertEquals(0.0, zeroSummary.sgpa, 0.0001)
+        assertEquals(0.0, zeroSummary.totalCredits, 0.0001)
+        assertEquals(0, zeroSummary.countedSubjects)
+
+        // Weighted SGPA calculation including decimal credits and R = 0 grade
+        val inputs = mapOf(
+            21L to CalculatorSubjectInput(creditsText = "4", grade = "Ex"), // 4 * 10 = 40
+            22L to CalculatorSubjectInput(creditsText = "1.5", grade = "A") // 1.5 * 9 = 13.5
+        )
+        val summary = SgpaCalculatorEngine.calculate(target2.subjects, inputs)
+        // (40 + 13.5) / 5.5 = 9.72727...
+        assertEquals(5.5, summary.totalCredits, 0.0001)
+        assertEquals(2, summary.countedSubjects)
+        assertEquals(9.727272, summary.sgpa, 0.001)
+
+        val rInputs = mapOf(
+            21L to CalculatorSubjectInput(creditsText = "3", grade = "Ex"), // 30
+            22L to CalculatorSubjectInput(creditsText = "1", grade = "R")   // 0
+        )
+        val rSummary = SgpaCalculatorEngine.calculate(target2.subjects, rInputs)
+        assertEquals(4.0, rSummary.totalCredits, 0.0001)
+        assertEquals(7.5, rSummary.sgpa, 0.0001)
+
+        // 4-decimal precision without premature 2-decimal rounding
+        assertEquals("0.0000", formatCalculatorSgpa(zeroSummary.sgpa))
+        assertEquals("0.0000", formatCalculatorSgpa(Double.NaN))
+        assertEquals("8.9375", formatCalculatorSgpa(143.0 / 16.0))
+        assertEquals("9.7273", formatCalculatorSgpa(summary.sgpa))
+
+        // Persistence round-trip + malformed JSON resilience
+        val encoded = ProfilePreferencesStore.encodeCalculatorInputs(inputs)
+        val decoded = ProfilePreferencesStore.decodeCalculatorInputs(encoded)
+        assertEquals(inputs, decoded)
+        assertTrue(ProfilePreferencesStore.decodeCalculatorInputs("broken json").isEmpty())
+    }
+
+    @Test
+    fun firestoreWorkspaceMapping_matchesRulesSchemaAndOmitsNulls() {
+        assertFalse(StudentProfile().hasAnyUserFields())
+        val profile = StudentProfile(
+            name = "  Surya Ponna ",
+            studentId = " N210456 ",
+            branch = " CSE ",
+            email = " ponnasurya8@gmail.com ",
+            autoSendEnabled = true
+        )
+        assertTrue(profile.hasAnyUserFields())
+
+        val profileMap = FirestoreWorkspaceRepository.profileToMap(profile)
+        assertEquals(
+            setOf("name", "studentId", "branch", "email", "autoSendEnabled"),
+            profileMap.keys
+        )
+        assertEquals("Surya Ponna", profileMap["name"])
+        assertEquals("N210456", profileMap["studentId"])
+        assertEquals("CSE", profileMap["branch"])
+        assertEquals("ponnasurya8@gmail.com", profileMap["email"])
+        assertEquals(true, profileMap["autoSendEnabled"])
+
+        val activeYear = AcademicYearWithSemesters(
+            year = AcademicYearEntity(id = 5L, title = "E1 – 2026-27", sortOrder = 0, isCompleted = false),
+            sem1 = sampleSemester(1, null),
+            sem2 = sampleSemester(2, 9.25)
+        )
+        val yearsList = FirestoreWorkspaceRepository.academicYearsToList(listOf(activeYear))
+        assertEquals(1, yearsList.size)
+        val yearMap = yearsList.first()
+        assertEquals(false, yearMap["completed"])
+        assertFalse(yearMap.containsKey("isCompleted"))
+
+        @Suppress("UNCHECKED_CAST")
+        val sem1Map = yearMap["sem1"] as Map<String, Any>
+        assertFalse(sem1Map.containsKey("sgpa"))
+        assertEquals(false, sem1Map["completed"])
+        @Suppress("UNCHECKED_CAST")
+        val sem1Subjects = sem1Map["subjects"] as List<Map<String, Any>>
+        assertEquals(3, sem1Subjects.size)
+        assertEquals(false, sem1Subjects.first()["lab"])
+        assertEquals(true, sem1Subjects.last()["lab"])
+        assertFalse(sem1Subjects.first().containsKey("isLab"))
+
+        @Suppress("UNCHECKED_CAST")
+        val sem2Map = yearMap["sem2"] as Map<String, Any>
+        assertEquals(9.25, sem2Map["sgpa"] as Double, 0.0001)
+        assertEquals(true, sem2Map["completed"])
+
+        val calcMap = FirestoreWorkspaceRepository.calculatorEntriesToMap(
+            mapOf(
+                101L to CalculatorSubjectInput(creditsText = "4", grade = "Ex"),
+                102L to CalculatorSubjectInput(creditsText = "", grade = "")
+            )
+        )
+        assertEquals(setOf("101"), calcMap.keys)
+        assertEquals("4", calcMap.getValue("101")["credits"])
+        assertEquals("Ex", calcMap.getValue("101")["grade"])
     }
 
     private fun readSheetXml(xlsxBytes: ByteArray): String {

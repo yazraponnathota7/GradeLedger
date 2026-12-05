@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudQueue
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -99,6 +101,8 @@ fun ProfileScreen(
     onClearOutbox: () -> Unit,
     onExportJsonBackup: () -> Unit,
     onRestoreJsonBackup: () -> Unit,
+    onSignOut: () -> Unit,
+    isSigningOut: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val profile = uiState.studentProfile
@@ -611,6 +615,108 @@ fun ProfileScreen(
                                     color = EmeraldDark,
                                     style = MaterialTheme.typography.labelLarge,
                                     maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Account & Cloud Sync Sign Out Card
+            item(key = "account_cloud_sync_card") {
+                ExecutiveCard(contentPadding = PaddingValues(18.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.VerifiedUser,
+                                contentDescription = null,
+                                tint = IndigoPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "Cloud Account",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Slate900
+                            )
+                        }
+
+                        Surface(
+                            color = SlateSurfaceMuted,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, SlateBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Signed in as",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Slate500
+                                )
+                                Text(
+                                    text = uiState.signedInEmail.ifBlank { "Google Account" },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Slate900,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("signed_in_email_text")
+                                )
+                                Text(
+                                    text = if (uiState.isNetworkAvailable) {
+                                        "Cloud Firestore sync active (offline cache enabled)"
+                                    } else {
+                                        "Offline mode active • Changes sync automatically when reconnected"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (uiState.isNetworkAvailable) EmeraldDark else AmberDark
+                                )
+                            }
+                        }
+
+                        if (!uiState.cloudSyncError.isNullOrBlank()) {
+                            Text(
+                                text = "Sync notice: ${uiState.cloudSyncError}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = RoseError
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onSignOut,
+                            enabled = !isSigningOut,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, RoseError.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("sign_out_button")
+                        ) {
+                            if (isSigningOut) {
+                                CircularProgressIndicator(
+                                    color = RoseError,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Signing Out…", color = RoseError, fontWeight = FontWeight.SemiBold)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Outlined.Logout,
+                                    contentDescription = null,
+                                    tint = RoseError,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Sign Out",
+                                    color = RoseError,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                             }
                         }

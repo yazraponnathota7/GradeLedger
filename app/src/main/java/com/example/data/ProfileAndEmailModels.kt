@@ -14,6 +14,14 @@ data class StudentProfile(
 ) {
     val initials: String
         get() = computeInitials(name)
+
+    fun hasAnyUserFields(): Boolean {
+        return name.isNotBlank() ||
+            studentId.isNotBlank() ||
+            branch.isNotBlank() ||
+            email.isNotBlank() ||
+            autoSendEnabled
+    }
 }
 
 data class QueuedEmailReport(

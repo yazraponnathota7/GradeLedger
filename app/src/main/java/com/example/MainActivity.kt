@@ -27,9 +27,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Assessment
+import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.outlined.Assessment
+import androidx.compose.material.icons.outlined.Calculate
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.AlertDialog
@@ -57,6 +59,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,10 +69,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.auth.AuthManager
+import com.example.auth.authStateFlow
 import com.example.data.AcademicBackupManager
+import com.example.data.FirestoreWorkspaceRepository
 import com.example.data.SubjectEntity
 import com.example.export.AcademicExcelExporter
 import com.example.export.AcademicPdfExporter
@@ -78,6 +89,9 @@ import com.example.export.ExportShareHelper
 import com.example.export.PendingExportPayload
 import com.example.ui.AcademicViewModel
 import com.example.ui.AppDestination
+import com.example.ui.AuthCheckingSessionScreen
+import com.example.ui.AuthScreen
+import com.example.ui.CalculatorScreen
 import com.example.ui.HomeScreen
 import com.example.ui.PerformanceScreen
 import com.example.ui.ProfileScreen
@@ -98,6 +112,8 @@ import com.example.ui.theme.Slate600
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.SlateBackground
 import com.example.ui.theme.SlateBorder
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -108,7 +124,70 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             GradeLedgerTheme {
-                GradeLedgerApp()
+                GradeLedgerAuthRoot()
+            }
+        }
+    }
+}
+
+@Composable
+fun GradeLedgerAuthRoot() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val currentUser by remember { Firebase.auth.authStateFlow() }
+        .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+    var isCheckingSession by remember { mutableStateOf(Firebase.auth.currentUser == null) }
+
+    LaunchedEffect(Unit) {
+        if (Firebase.auth.currentUser == null) {
+            AuthManager.attemptAutoSignIn(
+                context = context,
+                credentialManager = credentialManager,
+                scope = scope,
+                onAuthSuccess = { isCheckingSession = false },
+                onUnauthenticated = { isCheckingSession = false }
+            )
+        } else {
+            isCheckingSession = false
+        }
+    }
+
+    val user = currentUser
+    when {
+        isCheckingSession && user == null -> AuthCheckingSessionScreen()
+        user == null -> AuthScreen(
+            onAuthSuccess = { isCheckingSession = false }
+        )
+        else -> {
+            key(user.uid) {
+                val viewModel: AcademicViewModel = viewModel(
+                    key = user.uid,
+                    factory = viewModelFactory {
+                        initializer {
+                            val app = checkNotNull(this[APPLICATION_KEY])
+                            val dbId = app.getString(R.string.firestore_database_id)
+                            val firestore = FirestoreWorkspaceRepository.createConfiguredFirestore(dbId)
+                            AcademicViewModel(
+                                application = app,
+                                currentUserId = user.uid,
+                                currentUserEmail = user.email.orEmpty(),
+                                firestoreRepository = FirestoreWorkspaceRepository(firestore)
+                            )
+                        }
+                    }
+                )
+                GradeLedgerApp(
+                    viewModel = viewModel,
+                    onSignOut = { onComplete ->
+                        AuthManager.signOut(
+                            credentialManager = credentialManager,
+                            scope = scope,
+                            beforeAuthSignOut = { viewModel.prepareForSignOut() },
+                            onSignOutComplete = onComplete
+                        )
+                    }
+                )
             }
         }
     }
@@ -116,12 +195,14 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun GradeLedgerApp(
-    viewModel: AcademicViewModel = viewModel()
+    viewModel: AcademicViewModel,
+    onSignOut: (onComplete: () -> Unit) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    var isSigningOut by remember { mutableStateOf(false) }
 
     var showNewYearDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
@@ -226,7 +307,7 @@ fun GradeLedgerApp(
         BackHandler {
             viewModel.navigatePerformanceBack()
         }
-    } else if (uiState.destination == AppDestination.PROFILE) {
+    } else if (uiState.destination == AppDestination.PROFILE || uiState.destination == AppDestination.CALCULATOR) {
         BackHandler {
             viewModel.selectDestination(AppDestination.HOME)
         }
@@ -328,6 +409,15 @@ fun GradeLedgerApp(
                                 )
                             }
 
+                            AppDestination.CALCULATOR -> {
+                                CalculatorScreen(
+                                    uiState = uiState,
+                                    onCreditsChanged = viewModel::updateCalculatorCredits,
+                                    onGradeChanged = viewModel::updateCalculatorGrade,
+                                    onResetCalculator = viewModel::resetCalculatorForCurrentSemester
+                                )
+                            }
+
                             AppDestination.PERFORMANCE -> {
                                 PerformanceScreen(
                                     uiState = uiState,
@@ -413,7 +503,14 @@ fun GradeLedgerApp(
                                         openJsonBackupLauncher.launch(
                                             arrayOf("application/json", "text/plain", "*/*")
                                         )
-                                    }
+                                    },
+                                    onSignOut = {
+                                        if (!isSigningOut) {
+                                            isSigningOut = true
+                                            onSignOut { isSigningOut = false }
+                                        }
+                                    },
+                                    isSigningOut = isSigningOut
                                 )
                             }
                         }
@@ -554,6 +651,9 @@ private fun GradeLedgerBottomBar(
                     label = {
                         Text(
                             text = "Home",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                             fontWeight = if (currentDestination == AppDestination.HOME) FontWeight.Bold else FontWeight.Medium
                         )
                     },
@@ -568,6 +668,34 @@ private fun GradeLedgerBottomBar(
                 )
 
                 NavigationBarItem(
+                    selected = currentDestination == AppDestination.CALCULATOR,
+                    onClick = { onSelectDestination(AppDestination.CALCULATOR) },
+                    icon = {
+                        Icon(
+                            imageVector = if (currentDestination == AppDestination.CALCULATOR) Icons.Filled.Calculate else Icons.Outlined.Calculate,
+                            contentDescription = "Calculator"
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = "Calculator",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (currentDestination == AppDestination.CALCULATOR) FontWeight.Bold else FontWeight.Medium
+                        )
+                    },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = IndigoPrimary,
+                        selectedTextColor = IndigoPrimary,
+                        indicatorColor = IndigoSoft,
+                        unselectedIconColor = Slate500,
+                        unselectedTextColor = Slate500
+                    ),
+                    modifier = Modifier.testTag("nav_calculator_tab")
+                )
+
+                NavigationBarItem(
                     selected = currentDestination == AppDestination.PERFORMANCE,
                     onClick = { onSelectDestination(AppDestination.PERFORMANCE) },
                     icon = {
@@ -579,6 +707,9 @@ private fun GradeLedgerBottomBar(
                     label = {
                         Text(
                             text = "Performance",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                             fontWeight = if (currentDestination == AppDestination.PERFORMANCE) FontWeight.Bold else FontWeight.Medium
                         )
                     },
@@ -604,6 +735,9 @@ private fun GradeLedgerBottomBar(
                     label = {
                         Text(
                             text = "Profile",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                             fontWeight = if (currentDestination == AppDestination.PROFILE) FontWeight.Bold else FontWeight.Medium
                         )
                     },
@@ -642,7 +776,7 @@ private fun GradeLedgerNavRail(
                     contentDescription = "Home"
                 )
             },
-            label = { Text("Home") },
+            label = { Text("Home", maxLines = 1, softWrap = false) },
             colors = NavigationRailItemDefaults.colors(
                 selectedIconColor = IndigoPrimary,
                 selectedTextColor = IndigoPrimary,
@@ -654,6 +788,26 @@ private fun GradeLedgerNavRail(
         )
         Spacer(Modifier.height(10.dp))
         NavigationRailItem(
+            selected = currentDestination == AppDestination.CALCULATOR,
+            onClick = { onSelectDestination(AppDestination.CALCULATOR) },
+            icon = {
+                Icon(
+                    imageVector = if (currentDestination == AppDestination.CALCULATOR) Icons.Filled.Calculate else Icons.Outlined.Calculate,
+                    contentDescription = "Calculator"
+                )
+            },
+            label = { Text("Calculator", maxLines = 1, softWrap = false) },
+            colors = NavigationRailItemDefaults.colors(
+                selectedIconColor = IndigoPrimary,
+                selectedTextColor = IndigoPrimary,
+                indicatorColor = IndigoSoft,
+                unselectedIconColor = Slate500,
+                unselectedTextColor = Slate500
+            ),
+            modifier = Modifier.testTag("rail_calculator_tab")
+        )
+        Spacer(Modifier.height(10.dp))
+        NavigationRailItem(
             selected = currentDestination == AppDestination.PERFORMANCE,
             onClick = { onSelectDestination(AppDestination.PERFORMANCE) },
             icon = {
@@ -662,7 +816,7 @@ private fun GradeLedgerNavRail(
                     contentDescription = "Performance"
                 )
             },
-            label = { Text("Performance") },
+            label = { Text("Performance", maxLines = 1, softWrap = false) },
             colors = NavigationRailItemDefaults.colors(
                 selectedIconColor = IndigoPrimary,
                 selectedTextColor = IndigoPrimary,
@@ -682,7 +836,7 @@ private fun GradeLedgerNavRail(
                     contentDescription = "Profile"
                 )
             },
-            label = { Text("Profile") },
+            label = { Text("Profile", maxLines = 1, softWrap = false) },
             colors = NavigationRailItemDefaults.colors(
                 selectedIconColor = IndigoPrimary,
                 selectedTextColor = IndigoPrimary,

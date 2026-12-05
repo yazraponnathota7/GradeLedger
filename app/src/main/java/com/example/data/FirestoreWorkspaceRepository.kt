@@ -1,0 +1,364 @@
+package com.example.data
+
+import com.example.auth.awaitFirebaseTask
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.PersistentCacheSettings
+import com.google.firebase.firestore.firestoreSettings
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+
+sealed interface CloudWorkspaceSnapshot {
+    data object NotCreatedYet : CloudWorkspaceSnapshot
+    data class Exists(
+        val profile: StudentProfile,
+        val academicYears: List<AcademicYearWithSemesters>,
+        val calculatorEntries: Map<Long, CalculatorSubjectInput>
+    ) : CloudWorkspaceSnapshot
+}
+
+class FirestoreWorkspaceRepository(
+    private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth
+) {
+
+    private fun requireUserId(): String {
+        return auth.currentUser?.uid
+            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+    }
+
+    fun observeWorkspace(userId: String): Flow<CloudWorkspaceSnapshot> = flow {
+        val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch while observing workspace." }
+        val docRef = db.collection("users").document(uid)
+        val path = docRef.path
+
+        emitAll(
+            docRef.snapshots()
+                .map { snapshot -> parseWorkspaceSnapshot(snapshot) }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.GET, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun createWorkspace(
+        userId: String,
+        profile: StudentProfile,
+        academicYears: List<AcademicYearWithSemesters>,
+        calculatorEntries: Map<Long, CalculatorSubjectInput>
+    ): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Refusing cross-user workspace write." }
+            val payload = hashMapOf<String, Any>(
+                "userId" to uid,
+                "profile" to profileToMap(profile),
+                "academicYears" to academicYearsToList(academicYears),
+                "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("users").document(uid).set(payload).awaitFirebaseTask()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateAcademicYears(
+        userId: String,
+        academicYears: List<AcademicYearWithSemesters>
+    ): Result<Unit> {
+        return updateWorkspaceFields(
+            userId = userId,
+            fields = hashMapOf(
+                "academicYears" to academicYearsToList(academicYears),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        )
+    }
+
+    suspend fun updateProfile(
+        userId: String,
+        profile: StudentProfile
+    ): Result<Unit> {
+        return updateWorkspaceFields(
+            userId = userId,
+            fields = hashMapOf(
+                "profile" to profileToMap(profile),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        )
+    }
+
+    suspend fun updateCalculatorEntries(
+        userId: String,
+        calculatorEntries: Map<Long, CalculatorSubjectInput>
+    ): Result<Unit> {
+        return updateWorkspaceFields(
+            userId = userId,
+            fields = hashMapOf(
+                "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        )
+    }
+
+    suspend fun updateAllWorkspaceData(
+        userId: String,
+        profile: StudentProfile,
+        academicYears: List<AcademicYearWithSemesters>,
+        calculatorEntries: Map<Long, CalculatorSubjectInput>
+    ): Result<Unit> {
+        return updateWorkspaceFields(
+            userId = userId,
+            fields = hashMapOf(
+                "profile" to profileToMap(profile),
+                "academicYears" to academicYearsToList(academicYears),
+                "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        )
+    }
+
+    private suspend fun updateWorkspaceFields(
+        userId: String,
+        fields: Map<String, Any>
+    ): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Refusing cross-user workspace update." }
+            db.collection("users").document(uid).update(fields).awaitFirebaseTask()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    companion object {
+        fun createConfiguredFirestore(databaseId: String): FirebaseFirestore {
+            val firestore = FirebaseFirestore.getInstance(databaseId)
+            runCatching {
+                firestore.firestoreSettings = firestoreSettings {
+                    setLocalCacheSettings(PersistentCacheSettings.newBuilder().build())
+                }
+            }
+            return firestore
+        }
+
+        internal fun parseWorkspaceSnapshot(snapshot: DocumentSnapshot): CloudWorkspaceSnapshot {
+            if (!snapshot.exists()) return CloudWorkspaceSnapshot.NotCreatedYet
+            val data = snapshot.data ?: return CloudWorkspaceSnapshot.NotCreatedYet
+            val profile = parseProfile(data["profile"] as? Map<*, *>)
+            val years = parseAcademicYears(data["academicYears"] as? List<*>)
+            val calc = parseCalculatorEntries(data["calculatorEntries"] as? Map<*, *>)
+            return CloudWorkspaceSnapshot.Exists(
+                profile = profile,
+                academicYears = years,
+                calculatorEntries = calc
+            )
+        }
+
+        internal fun profileToMap(profile: StudentProfile): Map<String, Any> {
+            return hashMapOf(
+                "name" to profile.name.trim().take(120),
+                "studentId" to profile.studentId.trim().take(60),
+                "branch" to profile.branch.trim().take(60),
+                "email" to profile.email.trim().take(200),
+                "autoSendEnabled" to profile.autoSendEnabled
+            )
+        }
+
+        internal fun academicYearsToList(years: List<AcademicYearWithSemesters>): List<Map<String, Any>> {
+            return years.take(40).map { ay ->
+                hashMapOf<String, Any>(
+                    "id" to ay.year.id,
+                    "title" to ay.year.title,
+                    "sortOrder" to ay.year.sortOrder,
+                    "completed" to ay.year.isCompleted,
+                    "sem1" to semesterToMap(ay.sem1),
+                    "sem2" to semesterToMap(ay.sem2)
+                )
+            }
+        }
+
+        private fun semesterToMap(sem: SemesterWithSubjects): Map<String, Any> {
+            val map = hashMapOf<String, Any?>(
+                "id" to sem.semester.id,
+                "academicYearId" to sem.semester.academicYearId,
+                "semesterNumber" to sem.semester.semesterNumber,
+                "sgpaText" to sem.semester.sgpaText,
+                "sgpa" to sem.semester.sgpa,
+                "completed" to sem.semester.isCompleted,
+                "subjects" to sem.subjects.map { subj -> subjectToMap(subj) }
+            )
+            @Suppress("UNCHECKED_CAST")
+            return map.filterValues { it != null } as Map<String, Any>
+        }
+
+        private fun subjectToMap(subject: SubjectEntity): Map<String, Any> {
+            return hashMapOf(
+                "id" to subject.id,
+                "semesterId" to subject.semesterId,
+                "name" to subject.name,
+                "lab" to subject.isLab,
+                "sortOrder" to subject.sortOrder,
+                "mid1" to subject.mid1,
+                "mid2" to subject.mid2,
+                "mid3" to subject.mid3,
+                "semMarks" to subject.semMarks,
+                "grade" to subject.grade
+            )
+        }
+
+        internal fun calculatorEntriesToMap(
+            inputs: Map<Long, CalculatorSubjectInput>
+        ): Map<String, Map<String, Any>> {
+            val result = linkedMapOf<String, Map<String, Any>>()
+            var count = 0
+            inputs.forEach { (subjectId, entry) ->
+                if (count >= 500) return@forEach
+                if (entry.creditsText.isNotBlank() || entry.grade.isNotBlank()) {
+                    result[subjectId.toString()] = hashMapOf(
+                        "credits" to entry.creditsText,
+                        "grade" to entry.grade
+                    )
+                    count++
+                }
+            }
+            return result
+        }
+
+        private fun parseProfile(raw: Map<*, *>?): StudentProfile {
+            if (raw == null) return StudentProfile()
+            return StudentProfile(
+                name = (raw["name"] as? String).orEmpty(),
+                studentId = (raw["studentId"] as? String).orEmpty(),
+                branch = (raw["branch"] as? String).orEmpty(),
+                email = (raw["email"] as? String).orEmpty(),
+                autoSendEnabled = raw["autoSendEnabled"] as? Boolean ?: false
+            )
+        }
+
+        private fun parseAcademicYears(rawList: List<*>?): List<AcademicYearWithSemesters> {
+            if (rawList == null) return emptyList()
+            return rawList.mapIndexedNotNull { idx, item ->
+                val map = item as? Map<*, *> ?: return@mapIndexedNotNull null
+                val yearId = (map["id"] as? Number)?.toLong() ?: (idx + 1).toLong()
+                val title = (map["title"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+                val sortOrder = (map["sortOrder"] as? Number)?.toInt() ?: idx
+                val completed = (map["completed"] as? Boolean) ?: (map["isCompleted"] as? Boolean) ?: false
+
+                val sem1 = parseSemester(map["sem1"] as? Map<*, *>, yearId, 1)
+                val sem2 = parseSemester(map["sem2"] as? Map<*, *>, yearId, 2)
+                AcademicYearWithSemesters(
+                    year = AcademicYearEntity(
+                        id = yearId,
+                        title = title,
+                        sortOrder = sortOrder,
+                        isCompleted = completed
+                    ),
+                    sem1 = sem1,
+                    sem2 = sem2
+                )
+            }
+        }
+
+        private fun parseSemester(
+            raw: Map<*, *>?,
+            yearId: Long,
+            defaultSemNum: Int
+        ): SemesterWithSubjects {
+            if (raw == null) {
+                return SemesterWithSubjects(
+                    semester = SemesterEntity(
+                        id = 0L,
+                        academicYearId = yearId,
+                        semesterNumber = defaultSemNum
+                    ),
+                    subjects = emptyList()
+                )
+            }
+            val semId = (raw["id"] as? Number)?.toLong() ?: 0L
+            val semNum = (raw["semesterNumber"] as? Number)?.toInt() ?: defaultSemNum
+            val sgpaText = (raw["sgpaText"] as? String).orEmpty()
+            val sgpa = (raw["sgpa"] as? Number)?.toDouble()?.takeIf { it.isFinite() }
+            val completed = (raw["completed"] as? Boolean) ?: (raw["isCompleted"] as? Boolean) ?: false
+
+            val rawSubjects = raw["subjects"] as? List<*> ?: emptyList<Any?>()
+            val subjects = rawSubjects.mapIndexedNotNull { sIdx, subjItem ->
+                val sMap = subjItem as? Map<*, *> ?: return@mapIndexedNotNull null
+                val name = (sMap["name"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+                SubjectEntity(
+                    id = (sMap["id"] as? Number)?.toLong() ?: 0L,
+                    semesterId = semId,
+                    name = name,
+                    isLab = (sMap["lab"] as? Boolean) ?: (sMap["isLab"] as? Boolean) ?: false,
+                    sortOrder = (sMap["sortOrder"] as? Number)?.toInt() ?: sIdx,
+                    mid1 = (sMap["mid1"] as? String).orEmpty(),
+                    mid2 = (sMap["mid2"] as? String).orEmpty(),
+                    mid3 = (sMap["mid3"] as? String).orEmpty(),
+                    semMarks = (sMap["semMarks"] as? String).orEmpty(),
+                    grade = (sMap["grade"] as? String).orEmpty()
+                )
+            }
+
+            return SemesterWithSubjects(
+                semester = SemesterEntity(
+                    id = semId,
+                    academicYearId = yearId,
+                    semesterNumber = semNum,
+                    sgpaText = sgpaText,
+                    sgpa = sgpa,
+                    isCompleted = completed
+                ),
+                subjects = subjects
+            )
+        }
+
+        private fun parseCalculatorEntries(raw: Map<*, *>?): Map<Long, CalculatorSubjectInput> {
+            if (raw == null) return emptyMap()
+            val result = linkedMapOf<Long, CalculatorSubjectInput>()
+            raw.forEach { (k, v) ->
+                val subjectId = k?.toString()?.toLongOrNull() ?: return@forEach
+                val entryMap = v as? Map<*, *> ?: return@forEach
+                val credits = (entryMap["credits"] as? String).orEmpty()
+                val grade = (entryMap["grade"] as? String).orEmpty()
+                if (credits.isNotBlank() || grade.isNotBlank()) {
+                    result[subjectId] = CalculatorSubjectInput(
+                        creditsText = credits,
+                        grade = grade
+                    )
+                }
+            }
+            return result
+        }
+    }
+}

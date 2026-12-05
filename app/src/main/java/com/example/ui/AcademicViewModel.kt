@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AcademicBackupManager
@@ -12,12 +13,18 @@ import com.example.data.AcademicDatabase
 import com.example.data.AcademicRepository
 import com.example.data.AcademicYearEntity
 import com.example.data.AcademicYearWithSemesters
+import com.example.data.ActiveCalculatorTarget
+import com.example.data.CalculatorSubjectInput
+import com.example.data.CalculatorSummary
+import com.example.data.CloudWorkspaceSnapshot
 import com.example.data.ConfirmSgpaResult
 import com.example.data.ExamTab
+import com.example.data.FirestoreWorkspaceRepository
 import com.example.data.ProfilePreferencesStore
 import com.example.data.QueuedEmailReport
 import com.example.data.SemesterEntity
 import com.example.data.SemesterWithSubjects
+import com.example.data.SgpaCalculatorEngine
 import com.example.data.SilentAutoSendPlanner
 import com.example.data.StudentProfile
 import com.example.data.SubjectEntity
@@ -26,6 +33,8 @@ import com.example.email.EmailJsReportService
 import com.example.email.EmailSendResult
 import com.example.export.AcademicExcelExporter
 import com.example.export.AcademicPdfExporter
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -37,6 +46,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
@@ -47,6 +57,7 @@ import java.util.UUID
 
 enum class AppDestination {
     HOME,
+    CALCULATOR,
     PERFORMANCE,
     PROFILE
 }
@@ -98,7 +109,10 @@ data class AcademicUiState(
     val studentProfile: StudentProfile = StudentProfile(),
     val emailOutboxQueue: List<QueuedEmailReport> = emptyList(),
     val isSendingEmail: Boolean = false,
-    val isNetworkAvailable: Boolean = true
+    val isNetworkAvailable: Boolean = true,
+    val calculatorInputs: Map<Long, CalculatorSubjectInput> = emptyMap(),
+    val signedInEmail: String = "",
+    val cloudSyncError: String? = null
 ) {
     val currentActiveYear: AcademicYearWithSemesters?
         get() = activeYears.firstOrNull { it.year.id == selectedActiveYearId }
@@ -120,9 +134,28 @@ data class AcademicUiState(
                 else -> null
             }
         }
+
+    val calculatorTarget: ActiveCalculatorTarget?
+        get() = SgpaCalculatorEngine.resolveActiveTarget(activeYears, selectedActiveYearId)
+
+    val calculatorSummary: CalculatorSummary
+        get() {
+            val target = calculatorTarget ?: return CalculatorSummary(
+                sgpa = 0.0,
+                totalCredits = 0.0,
+                countedSubjects = 0,
+                totalSubjects = 0
+            )
+            return SgpaCalculatorEngine.calculate(target.subjects, calculatorInputs)
+        }
 }
 
-class AcademicViewModel(application: Application) : AndroidViewModel(application) {
+class AcademicViewModel(
+    application: Application,
+    private val currentUserId: String,
+    private val currentUserEmail: String,
+    private val firestoreRepository: FirestoreWorkspaceRepository
+) : AndroidViewModel(application) {
 
     private val repository = AcademicRepository(
         AcademicDatabase.getInstance(application).academicDao()
@@ -149,8 +182,10 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
 
     private val studentProfileFlow = MutableStateFlow(profileStore.loadProfile())
     private val outboxQueueFlow = MutableStateFlow(profileStore.loadOutboxQueue())
+    private val calculatorInputsFlow = MutableStateFlow(profileStore.loadCalculatorInputs())
     private val isSendingEmailFlow = MutableStateFlow(false)
     private val isNetworkAvailableFlow = MutableStateFlow(checkCurrentInternetAvailable())
+    private val cloudSyncErrorFlow = MutableStateFlow<String?>(null)
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
@@ -161,7 +196,13 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
     private var settleRevealJob: Job? = null
     private var sgpaScheduleDebounceJob: Job? = null
     private var scheduleTickerJob: Job? = null
+    private var firestoreObserverJob: Job? = null
+    private var localAcademicYearsSyncJob: Job? = null
+    private var academicYearsDebouncePushJob: Job? = null
     private var autoSelectedInitialSemester = false
+    private var isWorkspaceReady = false
+    private var applyingRemoteSnapshot = false
+    private var lastPushedAcademicYearsSnapshot: List<AcademicYearWithSemesters>? = null
     private var latestAllYears: List<AcademicYearWithSemesters> = emptyList()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -223,22 +264,26 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         studentProfileFlow,
         outboxQueueFlow,
         isSendingEmailFlow,
-        isNetworkAvailableFlow
-    ) { profile, outbox, isSending, isOnline ->
+        isNetworkAvailableFlow,
+        cloudSyncErrorFlow
+    ) { profile, outbox, isSending, isOnline, syncError ->
         ProfileEmailSlice(
             profile = profile,
             outbox = outbox,
             isSending = isSending,
             isOnline = isOnline
-        )
+        ) to syncError
     }
 
     val uiState: StateFlow<AcademicUiState> = combine(
         repository.academicYears,
         navSelectionFlow,
         metaSliceFlow,
-        profileEmailSliceFlow
-    ) { allYears, nav, meta, emailSlice ->
+        profileEmailSliceFlow,
+        calculatorInputsFlow
+    ) { allYears, nav, meta, emailPair, calcInputs ->
+        val emailSlice = emailPair.first
+        val syncError = emailPair.second
         latestAllYears = allYears
         val active = allYears.filter { !it.year.isCompleted }
         val completed = allYears.filter { it.year.isCompleted }
@@ -285,20 +330,19 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
             studentProfile = emailSlice.profile,
             emailOutboxQueue = emailSlice.outbox,
             isSendingEmail = emailSlice.isSending,
-            isNetworkAvailable = emailSlice.isOnline
+            isNetworkAvailable = emailSlice.isOnline,
+            calculatorInputs = calcInputs,
+            signedInEmail = currentUserEmail,
+            cloudSyncError = syncError
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
-        initialValue = AcademicUiState()
+        initialValue = AcademicUiState(signedInEmail = currentUserEmail)
     )
 
     init {
-        viewModelScope.launch {
-            repository.ensureSeededIfEmpty()
-            isSeededFlow.value = true
-            checkAndExecuteScheduledEmailTask()
-        }
+        startCloudSync()
         registerNetworkObserver()
         if (isNetworkAvailableFlow.value && outboxQueueFlow.value.isNotEmpty()) {
             viewModelScope.launch {
@@ -313,8 +357,147 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun startCloudSync() {
+        firestoreObserverJob?.cancel()
+        localAcademicYearsSyncJob?.cancel()
+
+        firestoreObserverJob = viewModelScope.launch {
+            repository.ensureSeededIfEmpty()
+
+            firestoreRepository.observeWorkspace(currentUserId)
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w("AcademicVM", "Firestore workspace observe error", rootError)
+                    cloudSyncErrorFlow.value = rootError.localizedMessage ?: "Cloud sync paused"
+                    isWorkspaceReady = true
+                    isSeededFlow.value = true
+                }
+                .collect { remote ->
+                    when (remote) {
+                        CloudWorkspaceSnapshot.NotCreatedYet -> {
+                            handleInitialCloudCreation()
+                        }
+                        is CloudWorkspaceSnapshot.Exists -> {
+                            applyRemoteWorkspace(remote)
+                        }
+                    }
+                }
+        }
+
+        localAcademicYearsSyncJob = viewModelScope.launch {
+            repository.academicYears.collect { years ->
+                if (!isWorkspaceReady || applyingRemoteSnapshot) return@collect
+                if (years == lastPushedAcademicYearsSnapshot) return@collect
+                academicYearsDebouncePushJob?.cancel()
+                academicYearsDebouncePushJob = viewModelScope.launch {
+                    delay(350L)
+                    if (!isWorkspaceReady || applyingRemoteSnapshot) return@launch
+                    lastPushedAcademicYearsSnapshot = years
+                    firestoreRepository.updateAcademicYears(currentUserId, years)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleInitialCloudCreation() {
+        val localYears = repository.academicYears.first()
+        val localProfile = profileStore.loadProfile()
+        val localCalc = profileStore.loadCalculatorInputs()
+        val canMigrateLegacy = !profileStore.isLocalMigrationConsumed() &&
+            (localYears.isNotEmpty() || localProfile.hasAnyUserFields() || localCalc.isNotEmpty())
+
+        if (canMigrateLegacy) {
+            lastPushedAcademicYearsSnapshot = localYears
+            val result = firestoreRepository.createWorkspace(
+                userId = currentUserId,
+                profile = localProfile,
+                academicYears = localYears,
+                calculatorEntries = localCalc
+            )
+            if (result.isSuccess) {
+                profileStore.setLocalMigrationConsumed(true)
+                cloudSyncErrorFlow.value = null
+            }
+        } else {
+            applyingRemoteSnapshot = true
+            try {
+                lastPushedAcademicYearsSnapshot = emptyList()
+                repository.clearAllData()
+                profileStore.clearUserSessionData()
+                studentProfileFlow.value = StudentProfile()
+                calculatorInputsFlow.value = emptyMap()
+                outboxQueueFlow.value = emptyList()
+            } finally {
+                applyingRemoteSnapshot = false
+            }
+            val result = firestoreRepository.createWorkspace(
+                userId = currentUserId,
+                profile = StudentProfile(),
+                academicYears = emptyList(),
+                calculatorEntries = emptyMap()
+            )
+            if (result.isSuccess) {
+                profileStore.setLocalMigrationConsumed(true)
+                cloudSyncErrorFlow.value = null
+            }
+        }
+        isWorkspaceReady = true
+        isSeededFlow.value = true
+        checkAndExecuteScheduledEmailTask()
+    }
+
+    private suspend fun applyRemoteWorkspace(remote: CloudWorkspaceSnapshot.Exists) {
+        profileStore.setLocalMigrationConsumed(true)
+        applyingRemoteSnapshot = true
+        try {
+            if (remote.profile != studentProfileFlow.value) {
+                profileStore.saveProfile(remote.profile)
+                studentProfileFlow.value = remote.profile
+            }
+            if (remote.calculatorEntries != calculatorInputsFlow.value) {
+                profileStore.saveCalculatorInputs(remote.calculatorEntries)
+                calculatorInputsFlow.value = remote.calculatorEntries
+            }
+            val currentLocalYears = repository.academicYears.first()
+            lastPushedAcademicYearsSnapshot = remote.academicYears
+            if (remote.academicYears != currentLocalYears) {
+                repository.syncCloudAcademicYears(remote.academicYears)
+            }
+        } finally {
+            applyingRemoteSnapshot = false
+        }
+        cloudSyncErrorFlow.value = null
+        isWorkspaceReady = true
+        isSeededFlow.value = true
+        checkAndExecuteScheduledEmailTask()
+    }
+
+    suspend fun prepareForSignOut() {
+        isWorkspaceReady = false
+        firestoreObserverJob?.cancel()
+        localAcademicYearsSyncJob?.cancel()
+        academicYearsDebouncePushJob?.cancel()
+        sgpaScheduleDebounceJob?.cancel()
+        scheduleTickerJob?.cancel()
+        lastPushedAcademicYearsSnapshot = null
+        latestAllYears = emptyList()
+        studentProfileFlow.value = StudentProfile()
+        calculatorInputsFlow.value = emptyMap()
+        outboxQueueFlow.value = emptyList()
+        repository.clearAllData()
+        profileStore.clearUserSessionData()
+        profileStore.setLocalMigrationConsumed(true)
+    }
+
     override fun onCleared() {
         super.onCleared()
+        firestoreObserverJob?.cancel()
+        localAcademicYearsSyncJob?.cancel()
+        academicYearsDebouncePushJob?.cancel()
         sgpaScheduleDebounceJob?.cancel()
         scheduleTickerJob?.cancel()
         networkCallback?.let { cb ->
@@ -453,6 +636,7 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
     fun deleteAcademicYear(yearId: Long) {
         viewModelScope.launch {
             repository.deleteAcademicYear(yearId)
+            pruneCalculatorInputsFromLatestYears()
             triggerSavedIndicator()
             _events.tryEmit(UiEvent.ShowMessage("Academic Year deleted"))
             scheduleSilent24HourEvaluation(preferredYearId = null, debounceMs = 0L)
@@ -488,6 +672,11 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
     fun deleteSubject(subjectId: Long) {
         viewModelScope.launch {
             repository.deleteSubject(subjectId)
+            val updated = calculatorInputsFlow.value - subjectId
+            if (updated.size != calculatorInputsFlow.value.size) {
+                calculatorInputsFlow.value = updated
+                profileStore.saveCalculatorInputs(updated)
+            }
             triggerSavedIndicator()
         }
     }
@@ -557,6 +746,7 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 is ConfirmSgpaResult.YearCompleted -> {
+                    pruneCalculatorInputsFromLatestYears()
                     triggerSavedIndicator()
                     selectedPerfYearIdFlow.value = null
                     selectedPerfSemNumberFlow.value = null
@@ -600,10 +790,93 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun updateCalculatorCredits(subjectId: Long, rawCredits: String) {
+        val sanitized = SgpaCalculatorEngine.sanitizeCreditInput(rawCredits)
+        val currentMap = calculatorInputsFlow.value
+        val existing = currentMap[subjectId] ?: CalculatorSubjectInput()
+        val updatedEntry = existing.copy(creditsText = sanitized)
+        val nextMap = if (updatedEntry.creditsText.isEmpty() && updatedEntry.grade.isEmpty()) {
+            currentMap - subjectId
+        } else {
+            currentMap + (subjectId to updatedEntry)
+        }
+        calculatorInputsFlow.value = nextMap
+        profileStore.saveCalculatorInputs(nextMap)
+        if (isWorkspaceReady) {
+            viewModelScope.launch {
+                firestoreRepository.updateCalculatorEntries(currentUserId, nextMap)
+            }
+        }
+        triggerSavedIndicator()
+    }
+
+    fun updateCalculatorGrade(subjectId: Long, grade: String) {
+        val clean = grade.trim()
+        if (clean.isNotEmpty() && SgpaCalculatorEngine.gradeToPoints(clean) == null) return
+        val currentMap = calculatorInputsFlow.value
+        val existing = currentMap[subjectId] ?: CalculatorSubjectInput()
+        val updatedEntry = existing.copy(grade = clean)
+        val nextMap = if (updatedEntry.creditsText.isEmpty() && updatedEntry.grade.isEmpty()) {
+            currentMap - subjectId
+        } else {
+            currentMap + (subjectId to updatedEntry)
+        }
+        calculatorInputsFlow.value = nextMap
+        profileStore.saveCalculatorInputs(nextMap)
+        if (isWorkspaceReady) {
+            viewModelScope.launch {
+                firestoreRepository.updateCalculatorEntries(currentUserId, nextMap)
+            }
+        }
+        triggerSavedIndicator()
+    }
+
+    fun resetCalculatorForCurrentSemester() {
+        val target = uiState.value.calculatorTarget
+        val nextMap = if (target == null) {
+            emptyMap()
+        } else {
+            val targetIds = target.subjects.map { it.id }.toSet()
+            calculatorInputsFlow.value.filterKeys { it !in targetIds }
+        }
+        calculatorInputsFlow.value = nextMap
+        profileStore.saveCalculatorInputs(nextMap)
+        if (isWorkspaceReady) {
+            viewModelScope.launch {
+                firestoreRepository.updateCalculatorEntries(currentUserId, nextMap)
+            }
+        }
+        triggerSavedIndicator()
+        _events.tryEmit(UiEvent.ShowMessage("Calculator cleared"))
+    }
+
+    private suspend fun pruneCalculatorInputsFromLatestYears() {
+        val years = repository.academicYears.first()
+        val activeSubjectIds = years.filter { !it.year.isCompleted }
+            .flatMap { it.semesters }
+            .flatMap { it.subjects }
+            .map { it.id }
+            .toSet()
+        val current = calculatorInputsFlow.value
+        val pruned = current.filterKeys { it in activeSubjectIds }
+        if (pruned.size != current.size) {
+            calculatorInputsFlow.value = pruned
+            profileStore.saveCalculatorInputs(pruned)
+            if (isWorkspaceReady) {
+                firestoreRepository.updateCalculatorEntries(currentUserId, pruned)
+            }
+        }
+    }
+
     fun resetSampleData() {
         viewModelScope.launch {
             autoSelectedInitialSemester = false
             repository.resetSampleData()
+            calculatorInputsFlow.value = emptyMap()
+            profileStore.saveCalculatorInputs(emptyMap())
+            if (isWorkspaceReady) {
+                firestoreRepository.updateCalculatorEntries(currentUserId, emptyMap())
+            }
             selectedActiveYearIdFlow.value = null
             selectedSemesterNumberFlow.value = 1
             selectedExamTabFlow.value = ExamTab.MID_1
@@ -635,6 +908,11 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         )
         profileStore.saveProfile(updated)
         studentProfileFlow.value = updated
+        if (isWorkspaceReady) {
+            viewModelScope.launch {
+                firestoreRepository.updateProfile(currentUserId, updated)
+            }
+        }
         triggerSavedIndicator()
         _events.tryEmit(UiEvent.ShowMessage("Profile saved successfully!", isSuccess = true))
         scheduleSilent24HourEvaluation(
@@ -647,6 +925,11 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
         val updated = studentProfileFlow.value.copy(autoSendEnabled = enabled)
         profileStore.saveProfile(updated)
         studentProfileFlow.value = updated
+        if (isWorkspaceReady) {
+            viewModelScope.launch {
+                firestoreRepository.updateProfile(currentUserId, updated)
+            }
+        }
         triggerSavedIndicator()
         scheduleSilent24HourEvaluation(
             preferredYearId = null,
@@ -948,6 +1231,18 @@ class AcademicViewModel(application: Application) : AndroidViewModel(application
                 profileStore.saveProfile(snapshot.profile)
                 studentProfileFlow.value = snapshot.profile
                 repository.restoreAcademicYears(snapshot.years)
+                calculatorInputsFlow.value = emptyMap()
+                profileStore.saveCalculatorInputs(emptyMap())
+                if (isWorkspaceReady) {
+                    val syncedYears = repository.academicYears.first()
+                    lastPushedAcademicYearsSnapshot = syncedYears
+                    firestoreRepository.updateAllWorkspaceData(
+                        userId = currentUserId,
+                        profile = snapshot.profile,
+                        academicYears = syncedYears,
+                        calculatorEntries = emptyMap()
+                    )
+                }
                 autoSelectedInitialSemester = false
                 selectedActiveYearIdFlow.value = null
                 selectedSemesterNumberFlow.value = 1

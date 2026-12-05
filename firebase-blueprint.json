@@ -1,0 +1,53 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Cloud-synced academic workspace for a signed-in student, storing profile settings, active and completed academic years, and standalone SGPA calculator inputs.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching request.auth.uid."
+        },
+        "profile": {
+          "type": "object",
+          "description": "Student profile details (name, studentId, branch, email, autoSendEnabled)."
+        },
+        "academicYears": {
+          "type": "array",
+          "description": "Bounded list of active and completed AcademicYear objects containing sem1, sem2, subjects, marks, grades, and SGPAs."
+        },
+        "calculatorEntries": {
+          "type": "object",
+          "description": "Map keyed by subjectId string storing standalone SGPA calculator credits and grade."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() at creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated via FieldValue.serverTimestamp() on every sync."
+        }
+      },
+      "required": [
+        "userId",
+        "profile",
+        "academicYears",
+        "calculatorEntries",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserWorkspace"
+      },
+      "description": "Per-user private academic workspace document isolated strictly to the authenticated owner."
+    }
+  }
+}

@@ -1,0 +1,74 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidProfileMap(p) {
+      return p is map &&
+        p.keys().hasAll(['name', 'studentId', 'branch', 'email', 'autoSendEnabled']) &&
+        p.keys().hasOnly(['name', 'studentId', 'branch', 'email', 'autoSendEnabled']) &&
+        p.name is string && p.name.size() <= 120 &&
+        p.studentId is string && p.studentId.size() <= 60 &&
+        p.branch is string && p.branch.size() <= 60 &&
+        p.email is string && p.email.size() <= 200 &&
+        p.autoSendEnabled is bool;
+    }
+
+    function isValidUserWorkspace(data) {
+      return data.userId is string &&
+        data.userId == request.auth.uid &&
+        data.userId.size() <= 128 &&
+        isValidProfileMap(data.profile) &&
+        data.academicYears is list &&
+        data.academicYears.size() <= 40 &&
+        (data.academicYears.size() == 0 || data.academicYears[0] is map) &&
+        data.calculatorEntries is map &&
+        data.calculatorEntries.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.createdAt <= request.time &&
+        data.updatedAt is timestamp &&
+        data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && request.auth.uid == userId && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        request.auth.uid == userId &&
+        isValidId(userId) &&
+        incoming().keys().hasAll(['userId', 'profile', 'academicYears', 'calculatorEntries', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'profile', 'academicYears', 'calculatorEntries', 'createdAt', 'updatedAt']) &&
+        isValidUserWorkspace(incoming());
+
+      allow update: if isSignedIn() &&
+        request.auth.uid == userId &&
+        isValidId(userId) &&
+        isValidUserWorkspace(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['profile', 'academicYears', 'calculatorEntries', 'updatedAt']);
+
+      allow delete: if isSignedIn() && request.auth.uid == userId && isValidId(userId);
+    }
+  }
+}
