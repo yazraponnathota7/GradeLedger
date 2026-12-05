@@ -71,7 +71,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -136,7 +135,6 @@ fun GradeLedgerAuthRoot() {
     val context = LocalContext.current
     val activityContext = remember(context) { context.findActivity() ?: context }
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(activityContext) { CredentialManager.create(activityContext) }
     val currentUser by remember { Firebase.auth.authStateFlow() }
         .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
     var isCheckingSession by remember { mutableStateOf(Firebase.auth.currentUser == null) }
@@ -145,7 +143,6 @@ fun GradeLedgerAuthRoot() {
         if (Firebase.auth.currentUser == null) {
             AuthManager.attemptAutoSignIn(
                 context = activityContext,
-                credentialManager = credentialManager,
                 scope = scope,
                 onAuthSuccess = { isCheckingSession = false },
                 onUnauthenticated = { isCheckingSession = false }
@@ -183,7 +180,7 @@ fun GradeLedgerAuthRoot() {
                     viewModel = viewModel,
                     onSignOut = { onComplete ->
                         AuthManager.signOut(
-                            credentialManager = credentialManager,
+                            context = activityContext,
                             scope = scope,
                             beforeAuthSignOut = { viewModel.prepareForSignOut() },
                             onSignOutComplete = onComplete

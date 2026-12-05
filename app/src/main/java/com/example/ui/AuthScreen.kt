@@ -1,5 +1,9 @@
+@file:Suppress("DEPRECATION")
+
 package com.example.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -43,7 +47,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.credentials.CredentialManager
 import com.example.auth.AuthManager
 import com.example.auth.findActivity
 import com.example.ui.components.AppLogoBadge
@@ -92,10 +95,26 @@ fun AuthScreen(
     val context = LocalContext.current
     val activityContext = remember(context) { context.findActivity() ?: context }
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(activityContext) { CredentialManager.create(activityContext) }
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val googleSignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { activityResult ->
+        AuthManager.handleSignInResult(
+            data = activityResult.data,
+            scope = scope,
+            onAuthSuccess = {
+                isLoading = false
+                onAuthSuccess()
+            },
+            onAuthError = { msg ->
+                isLoading = false
+                errorMessage = msg
+            }
+        )
+    }
 
     Box(
         contentAlignment = Alignment.Center,
@@ -139,23 +158,14 @@ fun AuthScreen(
                 onClick = {
                     errorMessage = null
                     isLoading = true
-                    AuthManager.onGoogleSignInClicked(
-                        context = activityContext,
-                        credentialManager = credentialManager,
-                        scope = scope,
-                        onAuthSuccess = {
-                            isLoading = false
-                            onAuthSuccess()
-                        },
-                        onAuthError = { msg ->
-                            isLoading = false
-                            errorMessage = msg
-                        },
-                        onAuthCancelled = { msg ->
-                            isLoading = false
-                            errorMessage = msg
-                        }
-                    )
+                    try {
+                        val signInClient = AuthManager.buildGoogleSignInClient(activityContext)
+                        googleSignInLauncher.launch(signInClient.signInIntent)
+                    } catch (e: Exception) {
+                        isLoading = false
+                        errorMessage =
+                            "${e.javaClass.simpleName}: ${e.localizedMessage ?: e.message ?: "Unable to launch Google Sign-In"}"
+                    }
                 },
                 enabled = !isLoading,
                 shape = RoundedCornerShape(14.dp),
