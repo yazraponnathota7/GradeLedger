@@ -75,6 +75,14 @@
           }
         },
         {
+          "client_id": "558003353618-kb2q1alu3u7pq9satqg7qsgit53autbr.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.gradeledger.mrxkqp",
+            "certificate_hash": "7ced85a14928372ce7e1b9397f4341ac98279ae6"
+          }
+        },
+        {
           "client_id": "558003353618-1e78vnpems2ob42ipchgvcc6j0m9ue92.apps.googleusercontent.com",
           "client_type": 3
         }
