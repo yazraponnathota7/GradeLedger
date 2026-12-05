@@ -6,6 +6,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.Signature
+import android.os.Build
 import android.util.Log
 import com.example.R
 import com.google.android.gms.auth.api.signin.GoogleSignIn
@@ -29,6 +32,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.security.MessageDigest
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -62,6 +66,37 @@ internal suspend fun <T> Task<T>.awaitFirebaseTask(): T =
     }
 
 object AuthManager {
+
+    fun getAppSigningSha1(context: Context): String {
+        return try {
+            val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.GET_SIGNING_CERTIFICATES
+                )
+            } else {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.GET_SIGNATURES
+                )
+            }
+            val signatures: Array<out Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val signingInfo = packageInfo.signingInfo
+                when {
+                    signingInfo == null -> null
+                    signingInfo.hasMultipleSigners() -> signingInfo.apkContentsSigners
+                    else -> signingInfo.signingCertificateHistory
+                }
+            } else {
+                packageInfo.signatures
+            }
+            val certBytes = signatures?.firstOrNull()?.toByteArray() ?: return "UNAVAILABLE"
+            val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+            digest.joinToString(":") { byte -> "%02X".format(byte) }
+        } catch (e: Exception) {
+            "ERROR (${e.javaClass.simpleName})"
+        }
+    }
 
     fun buildGoogleSignInClient(context: Context): GoogleSignInClient {
         val clientId = context.getString(R.string.default_web_client_id)
@@ -112,6 +147,7 @@ object AuthManager {
     }
 
     fun handleSignInResult(
+        context: Context,
         data: Intent?,
         scope: CoroutineScope,
         onAuthSuccess: () -> Unit,
@@ -123,8 +159,9 @@ object AuthManager {
                 val account = task.getResult(ApiException::class.java)
                 val idToken = account?.idToken
                 if (idToken.isNullOrBlank()) {
+                    val actualSha1 = getAppSigningSha1(context)
                     onAuthError(
-                        "IllegalStateException: Google Sign-In succeeded but idToken was null. Check default_web_client_id."
+                        "Missing idToken | APK SHA-1: $actualSha1"
                     )
                     return@launch
                 }
@@ -133,10 +170,14 @@ object AuthManager {
                     .awaitFirebaseTask()
                 onAuthSuccess()
             } catch (e: ApiException) {
+                val actualSha1 = getAppSigningSha1(context)
                 val statusLabel = CommonStatusCodes.getStatusCodeString(e.statusCode)
-                Log.w(AUTH_TAG, "Google Sign-In ApiException (${e.statusCode}: $statusLabel)", e)
-                val detail = e.localizedMessage?.takeIf { it.isNotBlank() } ?: statusLabel
-                onAuthError("ApiException (${e.statusCode} - $statusLabel): $detail")
+                Log.w(
+                    AUTH_TAG,
+                    "Google Sign-In ApiException (${e.statusCode}: $statusLabel) | APK SHA-1: $actualSha1",
+                    e
+                )
+                onAuthError("Code ${e.statusCode} | APK SHA-1: $actualSha1")
             } catch (e: FirebaseAuthException) {
                 Log.e(AUTH_TAG, "FirebaseAuth error (${e.errorCode})", e)
                 onAuthError(

@@ -103,6 +103,7 @@ fun AuthScreen(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { activityResult ->
         AuthManager.handleSignInResult(
+            context = activityContext,
             data = activityResult.data,
             scope = scope,
             onAuthSuccess = {
