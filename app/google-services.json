@@ -7,59 +7,6 @@
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:558003353618:android:df43f6b4bf27bc93e8c0cb",
-        "android_client_info": {
-          "package_name": "com.aistudio.academicmarks.mrxkqp"
-        }
-      },
-      "oauth_client": [
-        {
-          "client_id": "558003353618-2hbiap0dabd84e7ac538vomt5cld3kq9.apps.googleusercontent.com",
-          "client_type": 1,
-          "android_info": {
-            "package_name": "com.aistudio.academicmarks.mrxkqp",
-            "certificate_hash": "39b1804941b3d27a234700b598d809553e62106a"
-          }
-        },
-        {
-          "client_id": "558003353618-k0j61sirq260v5p8o55ss1fna57o2n1m.apps.googleusercontent.com",
-          "client_type": 1,
-          "android_info": {
-            "package_name": "com.aistudio.academicmarks.mrxkqp",
-            "certificate_hash": "c5366107cbe3e762a13872ca38fa16a2d2b71480"
-          }
-        },
-        {
-          "client_id": "558003353618-qkenghsepm1mbk58oajpr8hkm36mt2hk.apps.googleusercontent.com",
-          "client_type": 1,
-          "android_info": {
-            "package_name": "com.aistudio.academicmarks.mrxkqp",
-            "certificate_hash": "a4433288692cbf2647b76561398532dd1e6e37d8"
-          }
-        },
-        {
-          "client_id": "558003353618-1e78vnpems2ob42ipchgvcc6j0m9ue92.apps.googleusercontent.com",
-          "client_type": 3
-        }
-      ],
-      "api_key": [
-        {
-          "current_key": "AIzaSyDThljqBl63Sy6GTnArLmE7ZbwYGnwe1Nc"
-        }
-      ],
-      "services": {
-        "appinvite_service": {
-          "other_platform_oauth_client": [
-            {
-              "client_id": "558003353618-1e78vnpems2ob42ipchgvcc6j0m9ue92.apps.googleusercontent.com",
-              "client_type": 3
-            }
-          ]
-        }
-      }
-    },
-    {
-      "client_info": {
         "mobilesdk_app_id": "1:558003353618:android:2d4480f78f1234d6e8c0cb",
         "android_client_info": {
           "package_name": "com.aistudio.gradeledger.mrxkqp"
