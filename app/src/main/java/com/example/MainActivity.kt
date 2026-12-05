@@ -79,6 +79,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.AuthManager
 import com.example.auth.authStateFlow
+import com.example.auth.findActivity
 import com.example.data.AcademicBackupManager
 import com.example.data.FirestoreWorkspaceRepository
 import com.example.data.SubjectEntity
@@ -133,8 +134,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun GradeLedgerAuthRoot() {
     val context = LocalContext.current
+    val activityContext = remember(context) { context.findActivity() ?: context }
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val credentialManager = remember(activityContext) { CredentialManager.create(activityContext) }
     val currentUser by remember { Firebase.auth.authStateFlow() }
         .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
     var isCheckingSession by remember { mutableStateOf(Firebase.auth.currentUser == null) }
@@ -142,7 +144,7 @@ fun GradeLedgerAuthRoot() {
     LaunchedEffect(Unit) {
         if (Firebase.auth.currentUser == null) {
             AuthManager.attemptAutoSignIn(
-                context = context,
+                context = activityContext,
                 credentialManager = credentialManager,
                 scope = scope,
                 onAuthSuccess = { isCheckingSession = false },

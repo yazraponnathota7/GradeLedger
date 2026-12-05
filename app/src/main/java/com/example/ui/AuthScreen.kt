@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import com.example.auth.AuthManager
+import com.example.auth.findActivity
 import com.example.ui.components.AppLogoBadge
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.IndigoSoft
@@ -89,8 +90,9 @@ fun AuthScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val activityContext = remember(context) { context.findActivity() ?: context }
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val credentialManager = remember(activityContext) { CredentialManager.create(activityContext) }
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -133,31 +135,12 @@ fun AuthScreen(
 
             Spacer(modifier = Modifier.height(28.dp))
 
-            if (!errorMessage.isNullOrBlank()) {
-                Surface(
-                    color = RoseError.copy(alpha = 0.1f),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, RoseError.copy(alpha = 0.3f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 14.dp)
-                        .testTag("auth_error_banner")
-                ) {
-                    Text(
-                        text = errorMessage.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = RoseError,
-                        modifier = Modifier.padding(12.dp)
-                    )
-                }
-            }
-
             Button(
                 onClick = {
                     errorMessage = null
                     isLoading = true
                     AuthManager.onGoogleSignInClicked(
-                        context = context,
+                        context = activityContext,
                         credentialManager = credentialManager,
                         scope = scope,
                         onAuthSuccess = {
@@ -168,8 +151,9 @@ fun AuthScreen(
                             isLoading = false
                             errorMessage = msg
                         },
-                        onAuthCancelled = {
+                        onAuthCancelled = { msg ->
                             isLoading = false
+                            errorMessage = msg
                         }
                     )
                 },
@@ -203,6 +187,25 @@ fun AuthScreen(
                         text = "Sign in with Google",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Surface(
+                    color = RoseError.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, RoseError.copy(alpha = 0.3f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auth_error_banner")
+                ) {
+                    Text(
+                        text = errorMessage.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RoseError,
+                        modifier = Modifier.padding(12.dp)
                     )
                 }
             }
