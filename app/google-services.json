@@ -14,6 +14,14 @@
       },
       "oauth_client": [
         {
+          "client_id": "558003353618-2hbiap0dabd84e7ac538vomt5cld3kq9.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.academicmarks.mrxkqp",
+            "certificate_hash": "39b1804941b3d27a234700b598d809553e62106a"
+          }
+        },
+        {
           "client_id": "558003353618-k0j61sirq260v5p8o55ss1fna57o2n1m.apps.googleusercontent.com",
           "client_type": 1,
           "android_info": {
@@ -80,6 +88,14 @@
           "android_info": {
             "package_name": "com.aistudio.gradeledger.mrxkqp",
             "certificate_hash": "7ced85a14928372ce7e1b9397f4341ac98279ae6"
+          }
+        },
+        {
+          "client_id": "558003353618-nj7apv787lkf1bevbmivnegv9utuglbg.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.gradeledger.mrxkqp",
+            "certificate_hash": "39b1804941b3d27a234700b598d809553e62106a"
           }
         },
         {
