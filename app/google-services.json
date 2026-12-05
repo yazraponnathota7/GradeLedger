@@ -59,6 +59,14 @@
       },
       "oauth_client": [
         {
+          "client_id": "558003353618-4p5lhocma1qn8iqpj5kkuou9378vvajl.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.gradeledger.mrxkqp",
+            "certificate_hash": "a4433288692cbf2647b76561398532dd1e6e37d8"
+          }
+        },
+        {
           "client_id": "558003353618-dsl7hmj0gvd2rjr3eobn9mmj0uf5hrtf.apps.googleusercontent.com",
           "client_type": 1,
           "android_info": {
