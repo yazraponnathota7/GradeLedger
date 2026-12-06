@@ -2,6 +2,7 @@ package com.example.data
 
 import com.example.auth.awaitFirebaseTask
 import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -9,12 +10,15 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.PersistentCacheSettings
+import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.firestoreSettings
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 
@@ -23,18 +27,89 @@ sealed interface CloudWorkspaceSnapshot {
     data class Exists(
         val profile: StudentProfile,
         val academicYears: List<AcademicYearWithSemesters>,
-        val calculatorEntries: Map<Long, CalculatorSubjectInput>
+        val calculatorEntries: Map<Long, CalculatorSubjectInput>,
+        val createdAt: Timestamp? = null
     ) : CloudWorkspaceSnapshot
+}
+
+sealed interface ServerFetchResult {
+    data class Exists(val snapshot: CloudWorkspaceSnapshot.Exists) : ServerFetchResult
+    data object NotFoundOnServer : ServerFetchResult
+    data class UnavailableOffline(val error: Exception) : ServerFetchResult
 }
 
 class FirestoreWorkspaceRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
 ) {
+    @Volatile
+    private var cachedCreatedAt: Timestamp? = null
+
+    @Volatile
+    private var confirmedServerDocExists: Boolean = false
 
     private fun requireUserId(): String {
         return auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+    }
+
+    suspend fun fetchWorkspaceServerFirst(userId: String): ServerFetchResult {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch while fetching workspace." }
+            val docRef = db.collection("users").document(uid)
+
+            val serverSnap = try {
+                docRef.get(Source.SERVER)
+                    .addOnFailureListener { err ->
+                        handleFirestoreError(err, OperationType.GET, path)
+                    }
+                    .awaitFirebaseTask()
+            } catch (serverErr: Exception) {
+                if (serverErr is CancellationException) throw serverErr
+                val cacheSnap = try {
+                    docRef.get(Source.CACHE)
+                        .addOnFailureListener { err ->
+                            handleFirestoreError(err, OperationType.GET, path)
+                        }
+                        .awaitFirebaseTask()
+                } catch (cacheErr: Exception) {
+                    if (cacheErr is CancellationException) throw cacheErr
+                    null
+                }
+                if (cacheSnap != null && cacheSnap.exists()) {
+                    val parsed = parseWorkspaceSnapshot(cacheSnap)
+                    if (parsed is CloudWorkspaceSnapshot.Exists) {
+                        confirmedServerDocExists = true
+                        parsed.createdAt?.let { cachedCreatedAt = it }
+                        return ServerFetchResult.Exists(parsed)
+                    }
+                }
+                return ServerFetchResult.UnavailableOffline(serverErr)
+            }
+
+            if (!serverSnap.exists()) {
+                confirmedServerDocExists = false
+                cachedCreatedAt = null
+                ServerFetchResult.NotFoundOnServer
+            } else {
+                val parsed = parseWorkspaceSnapshot(serverSnap)
+                if (parsed is CloudWorkspaceSnapshot.Exists) {
+                    confirmedServerDocExists = true
+                    parsed.createdAt?.let { cachedCreatedAt = it }
+                    ServerFetchResult.Exists(parsed)
+                } else {
+                    confirmedServerDocExists = false
+                    ServerFetchResult.NotFoundOnServer
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            ServerFetchResult.UnavailableOffline(e)
+        }
     }
 
     fun observeWorkspace(userId: String): Flow<CloudWorkspaceSnapshot> = flow {
@@ -45,7 +120,20 @@ class FirestoreWorkspaceRepository(
 
         emitAll(
             docRef.snapshots()
-                .map { snapshot -> parseWorkspaceSnapshot(snapshot) }
+                .map { snapshot ->
+                    // Do not mistake an empty cold local cache for a missing server document.
+                    if (!snapshot.exists() && snapshot.metadata.isFromCache) {
+                        null
+                    } else {
+                        val parsed = parseWorkspaceSnapshot(snapshot)
+                        if (parsed is CloudWorkspaceSnapshot.Exists) {
+                            confirmedServerDocExists = true
+                            parsed.createdAt?.let { cachedCreatedAt = it }
+                        }
+                        parsed
+                    }
+                }
+                .filterNotNull()
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
                         .filterIsInstance<FirebaseFirestoreException>()
@@ -70,6 +158,7 @@ class FirestoreWorkspaceRepository(
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Refusing cross-user workspace write." }
+            val docRef = db.collection("users").document(uid)
             val payload = hashMapOf<String, Any>(
                 "userId" to uid,
                 "profile" to profileToMap(profile),
@@ -78,12 +167,100 @@ class FirestoreWorkspaceRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            db.collection("users").document(uid).set(payload).awaitFirebaseTask()
+            docRef.set(payload)
+                .addOnFailureListener { err ->
+                    handleFirestoreError(err, OperationType.CREATE, path)
+                }
+                .awaitFirebaseTask()
+            confirmedServerDocExists = true
+            runCatching {
+                val createdSnap = docRef.get(Source.DEFAULT).awaitFirebaseTask()
+                createdSnap.getTimestamp("createdAt")?.let { cachedCreatedAt = it }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveFullWorkspace(
+        userId: String,
+        profile: StudentProfile,
+        academicYears: List<AcademicYearWithSemesters>,
+        calculatorEntries: Map<Long, CalculatorSubjectInput>
+    ): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Refusing cross-user workspace save." }
+            val docRef = db.collection("users").document(uid)
+
+            var createdAt = cachedCreatedAt
+            var exists = confirmedServerDocExists
+            if (createdAt == null) {
+                val checkSnap = runCatching {
+                    docRef.get(Source.DEFAULT)
+                        .addOnFailureListener { err ->
+                            handleFirestoreError(err, OperationType.GET, path)
+                        }
+                        .awaitFirebaseTask()
+                }.getOrNull()
+                if (checkSnap != null && checkSnap.exists()) {
+                    exists = true
+                    confirmedServerDocExists = true
+                    createdAt = checkSnap.getTimestamp("createdAt")
+                    if (createdAt != null) {
+                        cachedCreatedAt = createdAt
+                    }
+                }
+            }
+
+            if (!exists) {
+                return createWorkspace(
+                    userId = uid,
+                    profile = profile,
+                    academicYears = academicYears,
+                    calculatorEntries = calculatorEntries
+                )
+            }
+
+            if (createdAt != null) {
+                val fullPayload = hashMapOf<String, Any>(
+                    "userId" to uid,
+                    "profile" to profileToMap(profile),
+                    "academicYears" to academicYearsToList(academicYears),
+                    "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
+                    "createdAt" to createdAt,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                docRef.set(fullPayload)
+                    .addOnFailureListener { err ->
+                        handleFirestoreError(err, OperationType.UPDATE, path)
+                    }
+                    .awaitFirebaseTask()
+            } else {
+                // Document exists in cache while server createdAt is still pending:
+                // use update() so server rules preserve existing createdAt and replace maps/lists cleanly.
+                val updatePayload = hashMapOf<String, Any>(
+                    "profile" to profileToMap(profile),
+                    "academicYears" to academicYearsToList(academicYears),
+                    "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                docRef.update(updatePayload)
+                    .addOnFailureListener { err ->
+                        handleFirestoreError(err, OperationType.UPDATE, path)
+                    }
+                    .awaitFirebaseTask()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
         }
     }
@@ -133,14 +310,11 @@ class FirestoreWorkspaceRepository(
         academicYears: List<AcademicYearWithSemesters>,
         calculatorEntries: Map<Long, CalculatorSubjectInput>
     ): Result<Unit> {
-        return updateWorkspaceFields(
+        return saveFullWorkspace(
             userId = userId,
-            fields = hashMapOf(
-                "profile" to profileToMap(profile),
-                "academicYears" to academicYearsToList(academicYears),
-                "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
+            profile = profile,
+            academicYears = academicYears,
+            calculatorEntries = calculatorEntries
         )
     }
 
@@ -152,7 +326,12 @@ class FirestoreWorkspaceRepository(
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Refusing cross-user workspace update." }
-            db.collection("users").document(uid).update(fields).awaitFirebaseTask()
+            db.collection("users").document(uid)
+                .set(fields, SetOptions.merge())
+                .addOnFailureListener { err ->
+                    handleFirestoreError(err, OperationType.UPDATE, path)
+                }
+                .awaitFirebaseTask()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -179,10 +358,12 @@ class FirestoreWorkspaceRepository(
             val profile = parseProfile(data["profile"] as? Map<*, *>)
             val years = parseAcademicYears(data["academicYears"] as? List<*>)
             val calc = parseCalculatorEntries(data["calculatorEntries"] as? Map<*, *>)
+            val createdAt = snapshot.getTimestamp("createdAt")
             return CloudWorkspaceSnapshot.Exists(
                 profile = profile,
                 academicYears = years,
-                calculatorEntries = calc
+                calculatorEntries = calc,
+                createdAt = createdAt
             )
         }
 

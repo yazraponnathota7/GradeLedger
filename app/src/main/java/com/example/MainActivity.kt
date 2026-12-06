@@ -11,6 +11,7 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -19,10 +20,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,6 +36,8 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.Calculate
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.AlertDialog
@@ -40,6 +46,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -107,6 +114,9 @@ import com.example.ui.theme.GradeLedgerTheme
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.IndigoSoft
 import com.example.ui.theme.PureWhite
+import com.example.ui.theme.RoseError
+import com.example.ui.theme.RoseSoft
+import com.example.ui.theme.RoseSoftBorder
 import com.example.ui.theme.Slate500
 import com.example.ui.theme.Slate600
 import com.example.ui.theme.Slate900
@@ -377,12 +387,58 @@ fun GradeLedgerApp(
                         VerticalDivider(color = SlateBorder)
                     }
 
-                    Crossfade(
-                        targetState = uiState.destination,
-                        animationSpec = tween(durationMillis = 220),
-                        label = "screen_crossfade",
-                        modifier = Modifier.weight(1f)
-                    ) { dest ->
+                    Column(modifier = Modifier.weight(1f)) {
+                        val syncError = uiState.cloudSyncError
+                        if (!syncError.isNullOrBlank()) {
+                            Surface(
+                                color = RoseSoft,
+                                border = BorderStroke(1.dp, RoseSoftBorder),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                                    .testTag("global_cloud_sync_error_banner")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.CloudOff,
+                                        contentDescription = "Cloud Firestore error",
+                                        tint = RoseError,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Cloud Firestore Error: $syncError",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = RoseError,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = viewModel::dismissCloudSyncError,
+                                        modifier = Modifier.testTag("dismiss_cloud_sync_error_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Close,
+                                            contentDescription = "Dismiss cloud error",
+                                            tint = RoseError,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Crossfade(
+                            targetState = uiState.destination,
+                            animationSpec = tween(durationMillis = 220),
+                            label = "screen_crossfade",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                        ) { dest ->
                         when (dest) {
                             AppDestination.HOME -> {
                                 HomeScreen(
@@ -513,6 +569,7 @@ fun GradeLedgerApp(
                                 )
                             }
                         }
+                    }
                     }
                 }
             }

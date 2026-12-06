@@ -24,6 +24,7 @@ import com.example.data.ProfilePreferencesStore
 import com.example.data.QueuedEmailReport
 import com.example.data.SemesterEntity
 import com.example.data.SemesterWithSubjects
+import com.example.data.ServerFetchResult
 import com.example.data.SgpaCalculatorEngine
 import com.example.data.SilentAutoSendPlanner
 import com.example.data.StudentProfile
@@ -192,6 +193,7 @@ class AcademicViewModel(
 
     private val outboxMutex = Mutex()
     private val autoSendMutex = Mutex()
+    private val cloudWriteMutex = Mutex()
     private var savedBadgeJob: Job? = null
     private var settleRevealJob: Job? = null
     private var sgpaScheduleDebounceJob: Job? = null
@@ -202,6 +204,7 @@ class AcademicViewModel(
     private var autoSelectedInitialSemester = false
     private var isWorkspaceReady = false
     private var applyingRemoteSnapshot = false
+    private var hasPendingAcademicYearsSync = false
     private var lastPushedAcademicYearsSnapshot: List<AcademicYearWithSemesters>? = null
     private var latestAllYears: List<AcademicYearWithSemesters> = emptyList()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -364,6 +367,23 @@ class AcademicViewModel(
         firestoreObserverJob = viewModelScope.launch {
             repository.ensureSeededIfEmpty()
 
+            when (val initialFetch = firestoreRepository.fetchWorkspaceServerFirst(currentUserId)) {
+                is ServerFetchResult.Exists -> {
+                    applyRemoteWorkspace(initialFetch.snapshot)
+                }
+                ServerFetchResult.NotFoundOnServer -> {
+                    handleInitialCloudCreation()
+                }
+                is ServerFetchResult.UnavailableOffline -> {
+                    val msg = initialFetch.error.localizedMessage
+                        ?: "Unable to reach Cloud Firestore right now"
+                    cloudSyncErrorFlow.value = msg
+                    _events.tryEmit(UiEvent.ShowMessage("Cloud load failed: $msg"))
+                    isWorkspaceReady = true
+                    isSeededFlow.value = true
+                }
+            }
+
             firestoreRepository.observeWorkspace(currentUserId)
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
@@ -372,7 +392,9 @@ class AcademicViewModel(
                     if (firestoreError == null && error is CancellationException) throw error
                     val rootError = firestoreError ?: error
                     Log.w("AcademicVM", "Firestore workspace observe error", rootError)
-                    cloudSyncErrorFlow.value = rootError.localizedMessage ?: "Cloud sync paused"
+                    val msg = rootError.localizedMessage ?: "Cloud sync paused"
+                    cloudSyncErrorFlow.value = msg
+                    _events.tryEmit(UiEvent.ShowMessage("Cloud sync error: $msg"))
                     isWorkspaceReady = true
                     isSeededFlow.value = true
                 }
@@ -392,13 +414,40 @@ class AcademicViewModel(
             repository.academicYears.collect { years ->
                 if (!isWorkspaceReady || applyingRemoteSnapshot) return@collect
                 if (years == lastPushedAcademicYearsSnapshot) return@collect
+                hasPendingAcademicYearsSync = true
                 academicYearsDebouncePushJob?.cancel()
                 academicYearsDebouncePushJob = viewModelScope.launch {
-                    delay(350L)
+                    delay(150L)
                     if (!isWorkspaceReady || applyingRemoteSnapshot) return@launch
-                    lastPushedAcademicYearsSnapshot = years
-                    firestoreRepository.updateAcademicYears(currentUserId, years)
+                    pushFullWorkspaceNow(yearsOverride = years)
                 }
+            }
+        }
+    }
+
+    private suspend fun pushFullWorkspaceNow(
+        yearsOverride: List<AcademicYearWithSemesters>? = null,
+        profileOverride: StudentProfile? = null,
+        calcOverride: Map<Long, CalculatorSubjectInput>? = null
+    ) {
+        cloudWriteMutex.withLock {
+            val years = yearsOverride ?: repository.academicYears.first()
+            val profile = profileOverride ?: studentProfileFlow.value
+            val calc = calcOverride ?: calculatorInputsFlow.value
+            lastPushedAcademicYearsSnapshot = years
+            hasPendingAcademicYearsSync = false
+            val result = firestoreRepository.saveFullWorkspace(
+                userId = currentUserId,
+                profile = profile,
+                academicYears = years,
+                calculatorEntries = calc
+            )
+            result.onSuccess {
+                cloudSyncErrorFlow.value = null
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Failed to save to Cloud Firestore"
+                cloudSyncErrorFlow.value = msg
+                _events.tryEmit(UiEvent.ShowMessage("Cloud save failed: $msg"))
             }
         }
     }
@@ -407,8 +456,8 @@ class AcademicViewModel(
         val localYears = repository.academicYears.first()
         val localProfile = profileStore.loadProfile()
         val localCalc = profileStore.loadCalculatorInputs()
-        val canMigrateLegacy = !profileStore.isLocalMigrationConsumed() &&
-            (localYears.isNotEmpty() || localProfile.hasAnyUserFields() || localCalc.isNotEmpty())
+        val hasLocalData = localYears.isNotEmpty() || localProfile.hasAnyUserFields() || localCalc.isNotEmpty()
+        val canMigrateLegacy = (!profileStore.isLocalMigrationConsumed() || isWorkspaceReady) && hasLocalData
 
         if (canMigrateLegacy) {
             lastPushedAcademicYearsSnapshot = localYears
@@ -418,9 +467,13 @@ class AcademicViewModel(
                 academicYears = localYears,
                 calculatorEntries = localCalc
             )
-            if (result.isSuccess) {
+            result.onSuccess {
                 profileStore.setLocalMigrationConsumed(true)
                 cloudSyncErrorFlow.value = null
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Failed to initialize Cloud Firestore"
+                cloudSyncErrorFlow.value = msg
+                _events.tryEmit(UiEvent.ShowMessage("Cloud save failed: $msg"))
             }
         } else {
             applyingRemoteSnapshot = true
@@ -440,9 +493,13 @@ class AcademicViewModel(
                 academicYears = emptyList(),
                 calculatorEntries = emptyMap()
             )
-            if (result.isSuccess) {
+            result.onSuccess {
                 profileStore.setLocalMigrationConsumed(true)
                 cloudSyncErrorFlow.value = null
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Failed to initialize Cloud Firestore"
+                cloudSyncErrorFlow.value = msg
+                _events.tryEmit(UiEvent.ShowMessage("Cloud save failed: $msg"))
             }
         }
         isWorkspaceReady = true
@@ -476,11 +533,18 @@ class AcademicViewModel(
         checkAndExecuteScheduledEmailTask()
     }
 
+    fun dismissCloudSyncError() {
+        cloudSyncErrorFlow.value = null
+    }
+
     suspend fun prepareForSignOut() {
+        academicYearsDebouncePushJob?.cancel()
+        if (isWorkspaceReady && hasPendingAcademicYearsSync) {
+            runCatching { pushFullWorkspaceNow() }
+        }
         isWorkspaceReady = false
         firestoreObserverJob?.cancel()
         localAcademicYearsSyncJob?.cancel()
-        academicYearsDebouncePushJob?.cancel()
         sgpaScheduleDebounceJob?.cancel()
         scheduleTickerJob?.cancel()
         lastPushedAcademicYearsSnapshot = null
@@ -804,7 +868,7 @@ class AcademicViewModel(
         profileStore.saveCalculatorInputs(nextMap)
         if (isWorkspaceReady) {
             viewModelScope.launch {
-                firestoreRepository.updateCalculatorEntries(currentUserId, nextMap)
+                pushFullWorkspaceNow(calcOverride = nextMap)
             }
         }
         triggerSavedIndicator()
@@ -825,7 +889,7 @@ class AcademicViewModel(
         profileStore.saveCalculatorInputs(nextMap)
         if (isWorkspaceReady) {
             viewModelScope.launch {
-                firestoreRepository.updateCalculatorEntries(currentUserId, nextMap)
+                pushFullWorkspaceNow(calcOverride = nextMap)
             }
         }
         triggerSavedIndicator()
@@ -843,7 +907,7 @@ class AcademicViewModel(
         profileStore.saveCalculatorInputs(nextMap)
         if (isWorkspaceReady) {
             viewModelScope.launch {
-                firestoreRepository.updateCalculatorEntries(currentUserId, nextMap)
+                pushFullWorkspaceNow(calcOverride = nextMap)
             }
         }
         triggerSavedIndicator()
@@ -863,7 +927,7 @@ class AcademicViewModel(
             calculatorInputsFlow.value = pruned
             profileStore.saveCalculatorInputs(pruned)
             if (isWorkspaceReady) {
-                firestoreRepository.updateCalculatorEntries(currentUserId, pruned)
+                pushFullWorkspaceNow(yearsOverride = years, calcOverride = pruned)
             }
         }
     }
@@ -875,7 +939,7 @@ class AcademicViewModel(
             calculatorInputsFlow.value = emptyMap()
             profileStore.saveCalculatorInputs(emptyMap())
             if (isWorkspaceReady) {
-                firestoreRepository.updateCalculatorEntries(currentUserId, emptyMap())
+                pushFullWorkspaceNow(calcOverride = emptyMap())
             }
             selectedActiveYearIdFlow.value = null
             selectedSemesterNumberFlow.value = 1
@@ -910,7 +974,7 @@ class AcademicViewModel(
         studentProfileFlow.value = updated
         if (isWorkspaceReady) {
             viewModelScope.launch {
-                firestoreRepository.updateProfile(currentUserId, updated)
+                pushFullWorkspaceNow(profileOverride = updated)
             }
         }
         triggerSavedIndicator()
@@ -927,7 +991,7 @@ class AcademicViewModel(
         studentProfileFlow.value = updated
         if (isWorkspaceReady) {
             viewModelScope.launch {
-                firestoreRepository.updateProfile(currentUserId, updated)
+                pushFullWorkspaceNow(profileOverride = updated)
             }
         }
         triggerSavedIndicator()
@@ -1235,12 +1299,10 @@ class AcademicViewModel(
                 profileStore.saveCalculatorInputs(emptyMap())
                 if (isWorkspaceReady) {
                     val syncedYears = repository.academicYears.first()
-                    lastPushedAcademicYearsSnapshot = syncedYears
-                    firestoreRepository.updateAllWorkspaceData(
-                        userId = currentUserId,
-                        profile = snapshot.profile,
-                        academicYears = syncedYears,
-                        calculatorEntries = emptyMap()
+                    pushFullWorkspaceNow(
+                        yearsOverride = syncedYears,
+                        profileOverride = snapshot.profile,
+                        calcOverride = emptyMap()
                     )
                 }
                 autoSelectedInitialSemester = false
