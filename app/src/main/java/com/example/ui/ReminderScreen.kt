@@ -8,6 +8,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -15,8 +16,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,8 +30,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.outlined.AccessAlarm
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Edit
@@ -44,8 +47,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,6 +55,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -68,8 +71,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -511,12 +517,29 @@ fun ReminderScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GlobalReminderSelectorCard(
     settings: TimetableSettings,
     onSelectMinutes: (Int?) -> Unit
 ) {
+    val focusManager = LocalFocusManager.current
+    val savedMinutes = settings.globalReminderMinutes?.takeIf { it in 1..180 }
+    var isEnabled by remember { mutableStateOf(savedMinutes != null) }
+    var minutesInput by remember { mutableStateOf((savedMinutes ?: 10).toString()) }
+
+    LaunchedEffect(savedMinutes) {
+        if (savedMinutes != null) {
+            isEnabled = true
+            minutesInput = savedMinutes.toString()
+        } else {
+            isEnabled = false
+        }
+    }
+
+    val parsedMinutes = minutesInput.toIntOrNull()
+    val isValidInput = parsedMinutes != null && parsedMinutes in 1..180
+    val statusText = if (savedMinutes != null) "$savedMinutes min before" else "Off"
+
     Surface(
         color = PureWhite,
         border = BorderStroke(1.dp, SlateBorder),
@@ -527,66 +550,222 @@ private fun GlobalReminderSelectorCard(
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Icon(
-                    imageVector = Icons.Filled.NotificationsActive,
-                    contentDescription = null,
-                    tint = IndigoPrimary,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = "Global Reminder (All Periods)",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Slate900
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        color = if (isEnabled) IndigoSoft else SlateSurfaceMuted,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isEnabled) {
+                                    Icons.Filled.NotificationsActive
+                                } else {
+                                    Icons.Outlined.NotificationsOff
+                                },
+                                contentDescription = null,
+                                tint = if (isEnabled) IndigoPrimary else Slate500,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Global Reminder (All Periods)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Slate900,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (savedMinutes != null) IndigoPrimary else Slate500,
+                            modifier = Modifier.testTag("global_reminder_status_text")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Switch(
+                    checked = isEnabled,
+                    onCheckedChange = { checked ->
+                        isEnabled = checked
+                        if (!checked) {
+                            focusManager.clearFocus()
+                            onSelectMinutes(null)
+                        } else if (minutesInput.toIntOrNull()?.takeIf { it in 1..180 } == null) {
+                            minutesInput = "10"
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = PureWhite,
+                        checkedTrackColor = IndigoPrimary,
+                        uncheckedThumbColor = PureWhite,
+                        uncheckedTrackColor = Slate400,
+                        uncheckedBorderColor = SlateBorder
+                    ),
+                    modifier = Modifier.testTag("global_reminder_switch")
                 )
             }
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Applies to non-leisure classes unless a period has its own reminder.",
-                style = MaterialTheme.typography.bodySmall,
-                color = Slate500
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                val options: List<Int?> = listOf(null) + REMINDER_MINUTE_OPTIONS
-                options.forEach { minutes ->
-                    val selected = settings.globalReminderMinutes == minutes
-                    val label = if (minutes == null) "Off" else "$minutes min"
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onSelectMinutes(minutes) },
-                        label = {
+
+            AnimatedVisibility(visible = isEnabled) {
+                Column(modifier = Modifier.padding(top = 12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            color = SlateSurfaceMuted,
+                            border = BorderStroke(1.dp, SlateBorder),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        val current = (minutesInput.toIntOrNull() ?: 10).coerceIn(1, 180)
+                                        minutesInput = (current - 1).coerceAtLeast(1).toString()
+                                    },
+                                    enabled = (parsedMinutes ?: 10) > 1,
+                                    modifier = Modifier.testTag("global_reminder_decrement_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Remove,
+                                        contentDescription = "Decrease minutes",
+                                        tint = if ((parsedMinutes ?: 10) > 1) Slate900 else Slate400,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                OutlinedTextField(
+                                    value = minutesInput,
+                                    onValueChange = { raw ->
+                                        val digits = raw.filter { it.isDigit() }.take(3)
+                                        minutesInput = digits
+                                    },
+                                    singleLine = true,
+                                    textStyle = TabularNumericStyle.copy(
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center,
+                                        color = Slate900
+                                    ),
+                                    suffix = {
+                                        Text(
+                                            text = "min",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Slate500
+                                        )
+                                    },
+                                    isError = minutesInput.isNotEmpty() && !isValidInput,
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Number,
+                                        imeAction = ImeAction.Done
+                                    ),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = {
+                                            if (isValidInput && parsedMinutes != null) {
+                                                focusManager.clearFocus()
+                                                onSelectMinutes(parsedMinutes)
+                                            }
+                                        }
+                                    ),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedContainerColor = PureWhite,
+                                        unfocusedContainerColor = PureWhite,
+                                        focusedBorderColor = IndigoPrimary,
+                                        unfocusedBorderColor = SlateBorder,
+                                        errorBorderColor = RoseError
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .width(96.dp)
+                                        .testTag("global_reminder_minutes_input")
+                                )
+
+                                IconButton(
+                                    onClick = {
+                                        val current = (minutesInput.toIntOrNull() ?: 10).coerceIn(1, 180)
+                                        minutesInput = (current + 1).coerceAtMost(180).toString()
+                                    },
+                                    enabled = (parsedMinutes ?: 10) < 180,
+                                    modifier = Modifier.testTag("global_reminder_increment_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Add,
+                                        contentDescription = "Increase minutes",
+                                        tint = if ((parsedMinutes ?: 10) < 180) Slate900 else Slate400,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.weight(1f))
+
+                        Button(
+                            onClick = {
+                                if (isValidInput && parsedMinutes != null) {
+                                    focusManager.clearFocus()
+                                    onSelectMinutes(parsedMinutes)
+                                }
+                            },
+                            enabled = isValidInput,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = IndigoPrimary,
+                                contentColor = PureWhite
+                            ),
+                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("global_reminder_save_button")
+                        ) {
                             Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                text = "Save",
+                                style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 softWrap = false
                             )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (minutesInput.isNotEmpty() && !isValidInput) {
+                            "Enter a value between 1 and 180 minutes."
+                        } else {
+                            "Applies to non-leisure classes unless a period has its own reminder."
                         },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = IndigoPrimary,
-                            selectedLabelColor = PureWhite,
-                            containerColor = SlateSurfaceMuted,
-                            labelColor = Slate700
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selected,
-                            borderColor = SlateBorder,
-                            selectedBorderColor = IndigoPrimary
-                        ),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("global_reminder_chip_${minutes ?: "off"}")
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (minutesInput.isNotEmpty() && !isValidInput) RoseError else Slate500
                     )
                 }
+            }
+
+            if (!isEnabled) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Applies to non-leisure classes unless a period has its own reminder.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Slate500
+                )
             }
         }
     }
