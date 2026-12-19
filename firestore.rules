@@ -33,6 +33,28 @@ service cloud.firestore {
         p.autoSendEnabled is bool;
     }
 
+    function isValidTimetableMap(t) {
+      return t is map &&
+        t.size() <= 6 &&
+        t.keys().hasOnly(['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY']) &&
+        (!('MONDAY' in t) || (t.MONDAY is list && t.MONDAY.size() <= 24)) &&
+        (!('TUESDAY' in t) || (t.TUESDAY is list && t.TUESDAY.size() <= 24)) &&
+        (!('WEDNESDAY' in t) || (t.WEDNESDAY is list && t.WEDNESDAY.size() <= 24)) &&
+        (!('THURSDAY' in t) || (t.THURSDAY is list && t.THURSDAY.size() <= 24)) &&
+        (!('FRIDAY' in t) || (t.FRIDAY is list && t.FRIDAY.size() <= 24)) &&
+        (!('SATURDAY' in t) || (t.SATURDAY is list && t.SATURDAY.size() <= 24));
+    }
+
+    function isValidTimetableSettingsMap(s) {
+      return s is map &&
+        s.keys().hasOnly(['globalReminderMinutes']) &&
+        (!('globalReminderMinutes' in s) ||
+          s.globalReminderMinutes == null ||
+          (s.globalReminderMinutes is int &&
+            s.globalReminderMinutes >= 0 &&
+            s.globalReminderMinutes <= 180));
+    }
+
     function isValidUserWorkspace(data) {
       return data.userId is string &&
         data.userId == request.auth.uid &&
@@ -43,6 +65,8 @@ service cloud.firestore {
         (data.academicYears.size() == 0 || data.academicYears[0] is map) &&
         data.calculatorEntries is map &&
         data.calculatorEntries.size() <= 500 &&
+        (!('timetable' in data) || isValidTimetableMap(data.timetable)) &&
+        (!('timetableSettings' in data) || isValidTimetableSettingsMap(data.timetableSettings)) &&
         data.createdAt is timestamp &&
         data.createdAt <= request.time &&
         data.updatedAt is timestamp &&
@@ -57,7 +81,7 @@ service cloud.firestore {
         request.auth.uid == userId &&
         isValidId(userId) &&
         incoming().keys().hasAll(['userId', 'profile', 'academicYears', 'calculatorEntries', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['userId', 'profile', 'academicYears', 'calculatorEntries', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'profile', 'academicYears', 'calculatorEntries', 'timetable', 'timetableSettings', 'createdAt', 'updatedAt']) &&
         isValidUserWorkspace(incoming());
 
       allow update: if isSignedIn() &&
@@ -66,7 +90,7 @@ service cloud.firestore {
         isValidUserWorkspace(incoming()) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['profile', 'academicYears', 'calculatorEntries', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['profile', 'academicYears', 'calculatorEntries', 'timetable', 'timetableSettings', 'updatedAt']);
 
       allow delete: if isSignedIn() && request.auth.uid == userId && isValidId(userId);
     }

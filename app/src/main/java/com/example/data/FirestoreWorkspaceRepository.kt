@@ -28,6 +28,8 @@ sealed interface CloudWorkspaceSnapshot {
         val profile: StudentProfile,
         val academicYears: List<AcademicYearWithSemesters>,
         val calculatorEntries: Map<Long, CalculatorSubjectInput>,
+        val timetable: Map<String, List<TimetablePeriod>> = emptyMap(),
+        val timetableSettings: TimetableSettings = TimetableSettings(),
         val createdAt: Timestamp? = null
     ) : CloudWorkspaceSnapshot
 }
@@ -152,7 +154,9 @@ class FirestoreWorkspaceRepository(
         userId: String,
         profile: StudentProfile,
         academicYears: List<AcademicYearWithSemesters>,
-        calculatorEntries: Map<Long, CalculatorSubjectInput>
+        calculatorEntries: Map<Long, CalculatorSubjectInput>,
+        timetable: Map<String, List<TimetablePeriod>> = emptyMap(),
+        timetableSettings: TimetableSettings = TimetableSettings()
     ): Result<Unit> {
         val path = "users/$userId"
         return try {
@@ -164,6 +168,8 @@ class FirestoreWorkspaceRepository(
                 "profile" to profileToMap(profile),
                 "academicYears" to academicYearsToList(academicYears),
                 "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
+                "timetable" to timetableToMap(timetable),
+                "timetableSettings" to timetableSettingsToMap(timetableSettings),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -198,9 +204,8 @@ class FirestoreWorkspaceRepository(
             check(uid == userId) { "Refusing cross-user workspace save." }
             val docRef = db.collection("users").document(uid)
 
-            var createdAt = cachedCreatedAt
             var exists = confirmedServerDocExists
-            if (createdAt == null) {
+            if (!exists) {
                 val checkSnap = runCatching {
                     docRef.get(Source.DEFAULT)
                         .addOnFailureListener { err ->
@@ -211,10 +216,7 @@ class FirestoreWorkspaceRepository(
                 if (checkSnap != null && checkSnap.exists()) {
                     exists = true
                     confirmedServerDocExists = true
-                    createdAt = checkSnap.getTimestamp("createdAt")
-                    if (createdAt != null) {
-                        cachedCreatedAt = createdAt
-                    }
+                    checkSnap.getTimestamp("createdAt")?.let { cachedCreatedAt = it }
                 }
             }
 
@@ -227,35 +229,19 @@ class FirestoreWorkspaceRepository(
                 )
             }
 
-            if (createdAt != null) {
-                val fullPayload = hashMapOf<String, Any>(
-                    "userId" to uid,
-                    "profile" to profileToMap(profile),
-                    "academicYears" to academicYearsToList(academicYears),
-                    "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
-                    "createdAt" to createdAt,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                docRef.set(fullPayload)
-                    .addOnFailureListener { err ->
-                        handleFirestoreError(err, OperationType.UPDATE, path)
-                    }
-                    .awaitFirebaseTask()
-            } else {
-                // Document exists in cache while server createdAt is still pending:
-                // use update() so server rules preserve existing createdAt and replace maps/lists cleanly.
-                val updatePayload = hashMapOf<String, Any>(
-                    "profile" to profileToMap(profile),
-                    "academicYears" to academicYearsToList(academicYears),
-                    "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                docRef.update(updatePayload)
-                    .addOnFailureListener { err ->
-                        handleFirestoreError(err, OperationType.UPDATE, path)
-                    }
-                    .awaitFirebaseTask()
-            }
+            // Use update() on existing documents so timetable, timetableSettings, userId, and createdAt
+            // are strictly preserved while deleted academicYears/calculatorEntries keys are cleanly removed.
+            val updatePayload = hashMapOf<String, Any>(
+                "profile" to profileToMap(profile),
+                "academicYears" to academicYearsToList(academicYears),
+                "calculatorEntries" to calculatorEntriesToMap(calculatorEntries),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.update(updatePayload)
+                .addOnFailureListener { err ->
+                    handleFirestoreError(err, OperationType.UPDATE, path)
+                }
+                .awaitFirebaseTask()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -263,6 +249,109 @@ class FirestoreWorkspaceRepository(
             handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
         }
+    }
+
+    suspend fun saveTimetable(
+        userId: String,
+        timetable: Map<String, List<TimetablePeriod>>,
+        fallbackProfile: StudentProfile = StudentProfile(),
+        fallbackYears: List<AcademicYearWithSemesters> = emptyList(),
+        fallbackCalc: Map<Long, CalculatorSubjectInput> = emptyMap(),
+        fallbackSettings: TimetableSettings = TimetableSettings()
+    ): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Refusing cross-user timetable write." }
+            val normalized = TimetableScheduleHelper.normalizeTimetable(timetable)
+            if (!ensureDocExists(uid, fallbackProfile, fallbackYears, fallbackCalc, normalized, fallbackSettings)) {
+                return Result.success(Unit)
+            }
+            val payload = hashMapOf<String, Any>(
+                "timetable" to timetableToMap(normalized),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("users").document(uid)
+                .set(payload, SetOptions.merge())
+                .addOnFailureListener { err ->
+                    handleFirestoreError(err, OperationType.UPDATE, path)
+                }
+                .awaitFirebaseTask()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveTimetableSettings(
+        userId: String,
+        settings: TimetableSettings,
+        fallbackProfile: StudentProfile = StudentProfile(),
+        fallbackYears: List<AcademicYearWithSemesters> = emptyList(),
+        fallbackCalc: Map<Long, CalculatorSubjectInput> = emptyMap(),
+        fallbackTimetable: Map<String, List<TimetablePeriod>> = emptyMap()
+    ): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Refusing cross-user timetableSettings write." }
+            if (!ensureDocExists(uid, fallbackProfile, fallbackYears, fallbackCalc, fallbackTimetable, settings)) {
+                return Result.success(Unit)
+            }
+            val payload = hashMapOf<String, Any>(
+                "timetableSettings" to timetableSettingsToMap(settings),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("users").document(uid)
+                .set(payload, SetOptions.merge())
+                .addOnFailureListener { err ->
+                    handleFirestoreError(err, OperationType.UPDATE, path)
+                }
+                .awaitFirebaseTask()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Returns true if the document already existed (so caller should merge-update),
+     * or false if it was just created with all required fields already included.
+     */
+    private suspend fun ensureDocExists(
+        uid: String,
+        profile: StudentProfile,
+        years: List<AcademicYearWithSemesters>,
+        calc: Map<Long, CalculatorSubjectInput>,
+        timetable: Map<String, List<TimetablePeriod>>,
+        settings: TimetableSettings
+    ): Boolean {
+        if (confirmedServerDocExists) return true
+        val docRef = db.collection("users").document(uid)
+        val snap = runCatching { docRef.get(Source.DEFAULT).awaitFirebaseTask() }.getOrNull()
+        if (snap != null && snap.exists()) {
+            confirmedServerDocExists = true
+            snap.getTimestamp("createdAt")?.let { cachedCreatedAt = it }
+            return true
+        }
+        val createRes = createWorkspace(
+            userId = uid,
+            profile = profile,
+            academicYears = years,
+            calculatorEntries = calc,
+            timetable = timetable,
+            timetableSettings = settings
+        )
+        if (createRes.isFailure) {
+            throw createRes.exceptionOrNull() ?: IllegalStateException("Failed to create workspace")
+        }
+        return false
     }
 
     suspend fun updateAcademicYears(
@@ -358,11 +447,15 @@ class FirestoreWorkspaceRepository(
             val profile = parseProfile(data["profile"] as? Map<*, *>)
             val years = parseAcademicYears(data["academicYears"] as? List<*>)
             val calc = parseCalculatorEntries(data["calculatorEntries"] as? Map<*, *>)
+            val timetable = parseTimetable(data["timetable"] as? Map<*, *>)
+            val timetableSettings = parseTimetableSettings(data["timetableSettings"] as? Map<*, *>)
             val createdAt = snapshot.getTimestamp("createdAt")
             return CloudWorkspaceSnapshot.Exists(
                 profile = profile,
                 academicYears = years,
                 calculatorEntries = calc,
+                timetable = timetable,
+                timetableSettings = timetableSettings,
                 createdAt = createdAt
             )
         }
@@ -540,6 +633,69 @@ class FirestoreWorkspaceRepository(
                 }
             }
             return result
+        }
+
+        internal fun timetableToMap(
+            timetable: Map<String, List<TimetablePeriod>>
+        ): Map<String, List<Map<String, Any>>> {
+            val normalized = TimetableScheduleHelper.normalizeTimetable(timetable)
+            val result = linkedMapOf<String, List<Map<String, Any>>>()
+            TIMETABLE_DAYS.forEach { day ->
+                val list = normalized[day].orEmpty().take(24).map { period ->
+                    val entry = hashMapOf<String, Any>(
+                        "subject" to period.subject.trim().take(80),
+                        "startTime" to period.startTime,
+                        "endTime" to period.endTime
+                    )
+                    period.customReminderMinutes?.takeIf { it in 1..180 }?.let {
+                        entry["customReminderMinutes"] = it
+                    }
+                    entry
+                }
+                result[day] = list
+            }
+            return result
+        }
+
+        internal fun timetableSettingsToMap(
+            settings: TimetableSettings
+        ): Map<String, Any?> {
+            return hashMapOf(
+                "globalReminderMinutes" to settings.globalReminderMinutes?.takeIf { it in 1..180 }
+            )
+        }
+
+        internal fun parseTimetable(raw: Map<*, *>?): Map<String, List<TimetablePeriod>> {
+            if (raw == null) return emptyMap()
+            val result = linkedMapOf<String, List<TimetablePeriod>>()
+            TIMETABLE_DAYS.forEach { day ->
+                val rawList = raw[day] as? List<*> ?: emptyList<Any?>()
+                val periods = rawList.mapNotNull { item ->
+                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                    val subject = (map["subject"] as? String).orEmpty().trim()
+                    val startTime = TimetableScheduleHelper.normalizeTime(
+                        (map["startTime"] as? String).orEmpty()
+                    ) ?: return@mapNotNull null
+                    val endTime = TimetableScheduleHelper.normalizeTime(
+                        (map["endTime"] as? String).orEmpty()
+                    ) ?: return@mapNotNull null
+                    val custom = (map["customReminderMinutes"] as? Number)?.toInt()?.takeIf { it in 1..180 }
+                    TimetablePeriod(
+                        subject = subject.ifEmpty { "Free" },
+                        startTime = startTime,
+                        endTime = endTime,
+                        customReminderMinutes = custom
+                    )
+                }
+                result[day] = TimetableScheduleHelper.sortedPeriods(periods)
+            }
+            return result
+        }
+
+        internal fun parseTimetableSettings(raw: Map<*, *>?): TimetableSettings {
+            if (raw == null) return TimetableSettings()
+            val minutes = (raw["globalReminderMinutes"] as? Number)?.toInt()?.takeIf { it in 1..180 }
+            return TimetableSettings(globalReminderMinutes = minutes)
         }
     }
 }

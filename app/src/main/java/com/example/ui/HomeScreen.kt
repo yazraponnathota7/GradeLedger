@@ -49,8 +49,10 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Functions
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.School
 import androidx.compose.material.icons.outlined.Science
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -69,6 +71,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -93,8 +96,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.example.data.AcademicYearWithSemesters
 import com.example.data.ExamTab
+import com.example.data.NowAndNextStatus
 import com.example.data.SemesterWithSubjects
 import com.example.data.SubjectEntity
+import com.example.data.TimetableScheduleHelper
 import com.example.data.formatGpa
 import com.example.data.formatNumberClean
 import com.example.data.sanitizeMarkInput
@@ -146,6 +151,7 @@ fun HomeScreen(
     onUpdateSgpaDraft: (com.example.data.SemesterEntity, String) -> Unit,
     onConfirmSgpa: (com.example.data.AcademicYearEntity, com.example.data.SemesterEntity, String) -> Unit,
     onUnlockSemester: (com.example.data.SemesterEntity) -> Unit,
+    onOpenReminderTab: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val activeYear = uiState.currentActiveYear
@@ -153,6 +159,18 @@ fun HomeScreen(
     var newTheoryInput by remember(currentSemester?.semester?.id) { mutableStateOf("") }
     var newLabInput by remember(currentSemester?.semester?.id) { mutableStateOf("") }
     var showAddLabBar by remember(currentSemester?.semester?.id) { mutableStateOf(false) }
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            delay(30_000L)
+        }
+    }
+
+    val nowNext = remember(uiState.timetable, nowMillis) {
+        TimetableScheduleHelper.computeNowAndNext(uiState.timetable, nowMillis)
+    }
 
     Box(
         modifier = modifier
@@ -175,6 +193,17 @@ fun HomeScreen(
                         showSavedBadge = uiState.showSavedBadge,
                         onOpenNewYearDialog = onOpenNewYearDialog,
                         onOpenResetDialog = onOpenResetDialog
+                    )
+                }
+            }
+
+            // Compact Live Timetable "Now & Next" Card
+            item(key = "home_now_next_card") {
+                StaggeredRevealBox(revealState = uiState.homeRevealState, staggerIndex = 0) {
+                    NowAndNextCompactCard(
+                        status = nowNext,
+                        hasTimetable = TimetableScheduleHelper.hasAnyPeriods(uiState.timetable),
+                        onClick = onOpenReminderTab
                     )
                 }
             }
@@ -1639,3 +1668,134 @@ private fun EmptySectionCard(
         }
     }
 }
+
+@Composable
+private fun NowAndNextCompactCard(
+    status: NowAndNextStatus,
+    hasTimetable: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = PureWhite,
+        border = BorderStroke(1.dp, if (status.isCurrentlyInClass) IndigoSoftBorder else SlateBorder),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .testTag("home_now_next_card")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)
+        ) {
+            Surface(
+                color = if (status.isCurrentlyInClass) IndigoSoft else SlateSurfaceMuted,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.size(38.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.Schedule,
+                        contentDescription = "Live timetable",
+                        tint = if (status.isCurrentlyInClass) IndigoPrimary else Slate500,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            if (!hasTimetable) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "NOW & NEXT TIMETABLE",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        fontWeight = FontWeight.Bold,
+                        color = IndigoPrimary
+                    )
+                    Text(
+                        text = "Tap to upload your weekly schedule & alerts",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Slate600,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "NOW",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            fontWeight = FontWeight.Bold,
+                            color = if (status.isCurrentlyInClass) IndigoPrimary else Slate500
+                        )
+                        Text(
+                            text = status.nowTitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Slate900,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (status.nowSubtitle.isNotBlank()) {
+                            Text(
+                                text = status.nowSubtitle,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = if (status.isCurrentlyInClass) EmeraldDark else Slate500,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(30.dp)
+                            .background(SlateBorder)
+                    )
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "NEXT",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            fontWeight = FontWeight.Bold,
+                            color = Slate500
+                        )
+                        Text(
+                            text = status.nextTitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (status.hasUpcomingClass) Slate900 else Slate500,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (status.nextSubtitle.isNotBlank()) {
+                            Text(
+                                text = status.nextSubtitle,
+                                style = TabularNumericStyle.copy(
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = IndigoPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "Open Reminder tab",
+                tint = Slate400,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+

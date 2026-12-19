@@ -94,6 +94,32 @@ class ProfilePreferencesStore(context: Context) {
             .apply()
     }
 
+    fun loadTimetable(): Map<String, List<TimetablePeriod>> {
+        return runCatching {
+            val raw = prefs.getString(KEY_TIMETABLE, null) ?: return emptyMap()
+            decodeTimetable(raw)
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveTimetable(timetable: Map<String, List<TimetablePeriod>>) {
+        prefs.edit()
+            .putString(KEY_TIMETABLE, encodeTimetable(TimetableScheduleHelper.normalizeTimetable(timetable)))
+            .apply()
+    }
+
+    fun loadTimetableSettings(): TimetableSettings {
+        return runCatching {
+            val minutes = prefs.getInt(KEY_TIMETABLE_GLOBAL_MINUTES, -1)
+            TimetableSettings(globalReminderMinutes = minutes.takeIf { it > 0 })
+        }.getOrDefault(TimetableSettings())
+    }
+
+    fun saveTimetableSettings(settings: TimetableSettings) {
+        prefs.edit()
+            .putInt(KEY_TIMETABLE_GLOBAL_MINUTES, settings.globalReminderMinutes?.takeIf { it > 0 } ?: 0)
+            .apply()
+    }
+
     fun isLocalMigrationConsumed(): Boolean {
         return runCatching {
             prefs.getBoolean(KEY_MIGRATION_CONSUMED, false)
@@ -120,6 +146,8 @@ class ProfilePreferencesStore(context: Context) {
             .remove(KEY_SCHEDULED_EMAIL_TASK)
             .remove(KEY_SENT_SGPA_SIGNATURES)
             .remove(KEY_CALCULATOR_INPUTS)
+            .remove(KEY_TIMETABLE)
+            .remove(KEY_TIMETABLE_GLOBAL_MINUTES)
             .apply()
     }
 
@@ -138,6 +166,8 @@ class ProfilePreferencesStore(context: Context) {
         const val KEY_SENT_SGPA_SIGNATURES = "sent_sgpa_signatures"
         const val KEY_CALCULATOR_INPUTS = "calculator_subject_inputs"
         const val KEY_MIGRATION_CONSUMED = "local_cloud_migration_consumed"
+        const val KEY_TIMETABLE = "live_timetable_schedule"
+        const val KEY_TIMETABLE_GLOBAL_MINUTES = "live_timetable_global_reminder_minutes"
 
         internal fun encodeOutboxQueue(queue: List<QueuedEmailReport>): String {
             val rows = queue.map { item ->
@@ -251,6 +281,54 @@ class ProfilePreferencesStore(context: Context) {
                             grade = grade
                         )
                     }
+                }
+                result
+            }.getOrDefault(emptyMap())
+        }
+
+        internal fun encodeTimetable(timetable: Map<String, List<TimetablePeriod>>): String {
+            val map = linkedMapOf<String, Any?>()
+            TIMETABLE_DAYS.forEach { day ->
+                val list = timetable[day].orEmpty().map { period ->
+                    val entry = linkedMapOf<String, Any?>(
+                        "subject" to period.subject,
+                        "startTime" to period.startTime,
+                        "endTime" to period.endTime
+                    )
+                    if (period.customReminderMinutes != null) {
+                        entry["customReminderMinutes"] = period.customReminderMinutes
+                    }
+                    entry
+                }
+                map[day] = list
+            }
+            return SimpleJson.stringify(map, indent = 0)
+        }
+
+        internal fun decodeTimetable(raw: String): Map<String, List<TimetablePeriod>> {
+            return runCatching {
+                val parsed = SimpleJson.parse(raw) as? Map<*, *> ?: return emptyMap()
+                val result = linkedMapOf<String, List<TimetablePeriod>>()
+                TIMETABLE_DAYS.forEach { day ->
+                    val rawList = parsed[day] as? List<*> ?: emptyList<Any?>()
+                    val periods = rawList.mapNotNull { item ->
+                        val m = item as? Map<*, *> ?: return@mapNotNull null
+                        val subject = (m["subject"] as? String).orEmpty()
+                        val startTime = (m["startTime"] as? String).orEmpty()
+                        val endTime = (m["endTime"] as? String).orEmpty()
+                        val custom = (m["customReminderMinutes"] as? Number)?.toInt()?.takeIf { it in 1..180 }
+                        if (startTime.isNotBlank() && endTime.isNotBlank()) {
+                            TimetablePeriod(
+                                subject = subject,
+                                startTime = startTime,
+                                endTime = endTime,
+                                customReminderMinutes = custom
+                            )
+                        } else {
+                            null
+                        }
+                    }
+                    result[day] = TimetableScheduleHelper.sortedPeriods(periods)
                 }
                 result
             }.getOrDefault(emptyMap())

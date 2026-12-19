@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -34,12 +35,14 @@ import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.Calculate
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -85,6 +88,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.AuthManager
 import com.example.auth.authStateFlow
+import com.example.auth.configureAppCheck
 import com.example.auth.findActivity
 import com.example.data.AcademicBackupManager
 import com.example.data.FirestoreWorkspaceRepository
@@ -94,6 +98,7 @@ import com.example.export.AcademicPdfExporter
 import com.example.export.ExportFormat
 import com.example.export.ExportShareHelper
 import com.example.export.PendingExportPayload
+import com.example.reminder.TimetableAlarmScheduler
 import com.example.ui.AcademicViewModel
 import com.example.ui.AppDestination
 import com.example.ui.AuthCheckingSessionScreen
@@ -102,6 +107,7 @@ import com.example.ui.CalculatorScreen
 import com.example.ui.HomeScreen
 import com.example.ui.PerformanceScreen
 import com.example.ui.ProfileScreen
+import com.example.ui.ReminderScreen
 import com.example.ui.SplashPhase
 import com.example.ui.UiEvent
 import com.example.ui.components.ExportActionSheet
@@ -129,19 +135,35 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    private var openReminderRequestId = mutableStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Configure Firebase App Check with launch intent before any UI or Firebase calls.
+        configureAppCheck(this, intent)
+        TimetableAlarmScheduler.ensureNotificationChannel(this)
+        if (intent?.getBooleanExtra(TimetableAlarmScheduler.EXTRA_OPEN_REMINDER_TAB, false) == true) {
+            openReminderRequestId.value += 1
+        }
         enableEdgeToEdge()
         setContent {
             GradeLedgerTheme {
-                GradeLedgerAuthRoot()
+                GradeLedgerAuthRoot(openReminderSignal = openReminderRequestId.value)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(TimetableAlarmScheduler.EXTRA_OPEN_REMINDER_TAB, false)) {
+            openReminderRequestId.value += 1
         }
     }
 }
 
 @Composable
-fun GradeLedgerAuthRoot() {
+fun GradeLedgerAuthRoot(openReminderSignal: Int = 0) {
     val context = LocalContext.current
     val activityContext = remember(context) { context.findActivity() ?: context }
     val scope = rememberCoroutineScope()
@@ -188,6 +210,7 @@ fun GradeLedgerAuthRoot() {
                 )
                 GradeLedgerApp(
                     viewModel = viewModel,
+                    openReminderSignal = openReminderSignal,
                     onSignOut = { onComplete ->
                         AuthManager.signOut(
                             context = activityContext,
@@ -205,9 +228,16 @@ fun GradeLedgerAuthRoot() {
 @Composable
 fun GradeLedgerApp(
     viewModel: AcademicViewModel,
+    openReminderSignal: Int = 0,
     onSignOut: (onComplete: () -> Unit) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(openReminderSignal) {
+        if (openReminderSignal > 0) {
+            viewModel.selectDestination(AppDestination.REMINDER)
+        }
+    }
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -316,7 +346,11 @@ fun GradeLedgerApp(
         BackHandler {
             viewModel.navigatePerformanceBack()
         }
-    } else if (uiState.destination == AppDestination.PROFILE || uiState.destination == AppDestination.CALCULATOR) {
+    } else if (
+        uiState.destination == AppDestination.PROFILE ||
+        uiState.destination == AppDestination.CALCULATOR ||
+        uiState.destination == AppDestination.REMINDER
+    ) {
         BackHandler {
             viewModel.selectDestination(AppDestination.HOME)
         }
@@ -460,7 +494,10 @@ fun GradeLedgerApp(
                                     onUpdateSemGrade = viewModel::updateSemGrade,
                                     onUpdateSgpaDraft = viewModel::updateSgpaDraft,
                                     onConfirmSgpa = viewModel::confirmSemesterSgpa,
-                                    onUnlockSemester = viewModel::unlockSemester
+                                    onUnlockSemester = viewModel::unlockSemester,
+                                    onOpenReminderTab = {
+                                        viewModel.selectDestination(AppDestination.REMINDER)
+                                    }
                                 )
                             }
 
@@ -470,6 +507,18 @@ fun GradeLedgerApp(
                                     onCreditsChanged = viewModel::updateCalculatorCredits,
                                     onGradeChanged = viewModel::updateCalculatorGrade,
                                     onResetCalculator = viewModel::resetCalculatorForCurrentSemester
+                                )
+                            }
+
+                            AppDestination.REMINDER -> {
+                                ReminderScreen(
+                                    uiState = uiState,
+                                    onUploadTimetable = viewModel::uploadTimetable,
+                                    onDismissTimetableError = viewModel::dismissTimetableError,
+                                    onUpdateGlobalReminder = viewModel::updateGlobalReminderMinutes,
+                                    onEditPeriodSubject = viewModel::editTimetablePeriodSubject,
+                                    onUpdatePeriodReminder = viewModel::updateTimetablePeriodReminder,
+                                    onPermissionsUpdated = viewModel::rescheduleTimetableAlarms
                                 )
                             }
 
@@ -752,6 +801,34 @@ private fun GradeLedgerBottomBar(
                 )
 
                 NavigationBarItem(
+                    selected = currentDestination == AppDestination.REMINDER,
+                    onClick = { onSelectDestination(AppDestination.REMINDER) },
+                    icon = {
+                        Icon(
+                            imageVector = if (currentDestination == AppDestination.REMINDER) Icons.Filled.Schedule else Icons.Outlined.Schedule,
+                            contentDescription = "Reminder"
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = "Reminder",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (currentDestination == AppDestination.REMINDER) FontWeight.Bold else FontWeight.Medium
+                        )
+                    },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = IndigoPrimary,
+                        selectedTextColor = IndigoPrimary,
+                        indicatorColor = IndigoSoft,
+                        unselectedIconColor = Slate500,
+                        unselectedTextColor = Slate500
+                    ),
+                    modifier = Modifier.testTag("nav_reminder_tab")
+                )
+
+                NavigationBarItem(
                     selected = currentDestination == AppDestination.PERFORMANCE,
                     onClick = { onSelectDestination(AppDestination.PERFORMANCE) },
                     icon = {
@@ -861,6 +938,26 @@ private fun GradeLedgerNavRail(
                 unselectedTextColor = Slate500
             ),
             modifier = Modifier.testTag("rail_calculator_tab")
+        )
+        Spacer(Modifier.height(10.dp))
+        NavigationRailItem(
+            selected = currentDestination == AppDestination.REMINDER,
+            onClick = { onSelectDestination(AppDestination.REMINDER) },
+            icon = {
+                Icon(
+                    imageVector = if (currentDestination == AppDestination.REMINDER) Icons.Filled.Schedule else Icons.Outlined.Schedule,
+                    contentDescription = "Reminder"
+                )
+            },
+            label = { Text("Reminder", maxLines = 1, softWrap = false) },
+            colors = NavigationRailItemDefaults.colors(
+                selectedIconColor = IndigoPrimary,
+                selectedTextColor = IndigoPrimary,
+                indicatorColor = IndigoSoft,
+                unselectedIconColor = Slate500,
+                unselectedTextColor = Slate500
+            ),
+            modifier = Modifier.testTag("rail_reminder_tab")
         )
         Spacer(Modifier.height(10.dp))
         NavigationRailItem(

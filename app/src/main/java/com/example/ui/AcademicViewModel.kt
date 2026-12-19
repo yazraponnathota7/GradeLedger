@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -29,11 +30,16 @@ import com.example.data.SgpaCalculatorEngine
 import com.example.data.SilentAutoSendPlanner
 import com.example.data.StudentProfile
 import com.example.data.SubjectEntity
+import com.example.data.TimetablePeriod
+import com.example.data.TimetableScheduleHelper
+import com.example.data.TimetableSettings
 import com.example.data.safeAverage
 import com.example.email.EmailJsReportService
 import com.example.email.EmailSendResult
 import com.example.export.AcademicExcelExporter
 import com.example.export.AcademicPdfExporter
+import com.example.reminder.TimetableAiParser
+import com.example.reminder.TimetableAlarmScheduler
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +65,7 @@ import java.util.UUID
 enum class AppDestination {
     HOME,
     CALCULATOR,
+    REMINDER,
     PERFORMANCE,
     PROFILE
 }
@@ -113,7 +120,11 @@ data class AcademicUiState(
     val isNetworkAvailable: Boolean = true,
     val calculatorInputs: Map<Long, CalculatorSubjectInput> = emptyMap(),
     val signedInEmail: String = "",
-    val cloudSyncError: String? = null
+    val cloudSyncError: String? = null,
+    val timetable: Map<String, List<TimetablePeriod>> = emptyMap(),
+    val timetableSettings: TimetableSettings = TimetableSettings(),
+    val isParsingTimetable: Boolean = false,
+    val timetableError: String? = null
 ) {
     val currentActiveYear: AcademicYearWithSemesters?
         get() = activeYears.firstOrNull { it.year.id == selectedActiveYearId }
@@ -187,6 +198,11 @@ class AcademicViewModel(
     private val isSendingEmailFlow = MutableStateFlow(false)
     private val isNetworkAvailableFlow = MutableStateFlow(checkCurrentInternetAvailable())
     private val cloudSyncErrorFlow = MutableStateFlow<String?>(null)
+    private val timetableFlow = MutableStateFlow(profileStore.loadTimetable())
+    private val timetableSettingsFlow = MutableStateFlow(profileStore.loadTimetableSettings())
+    private val isParsingTimetableFlow = MutableStateFlow(false)
+    private val timetableErrorFlow = MutableStateFlow<String?>(null)
+    private val timetableAiParser = TimetableAiParser()
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
@@ -278,15 +294,38 @@ class AcademicViewModel(
         ) to syncError
     }
 
+    private data class TimetableSlice(
+        val timetable: Map<String, List<TimetablePeriod>>,
+        val settings: TimetableSettings,
+        val isParsing: Boolean,
+        val error: String?
+    )
+
+    private val timetableSliceFlow = combine(
+        timetableFlow,
+        timetableSettingsFlow,
+        isParsingTimetableFlow,
+        timetableErrorFlow
+    ) { timetable, settings, isParsing, error ->
+        TimetableSlice(
+            timetable = timetable,
+            settings = settings,
+            isParsing = isParsing,
+            error = error
+        )
+    }
+
     val uiState: StateFlow<AcademicUiState> = combine(
         repository.academicYears,
         navSelectionFlow,
         metaSliceFlow,
         profileEmailSliceFlow,
-        calculatorInputsFlow
-    ) { allYears, nav, meta, emailPair, calcInputs ->
+        combine(calculatorInputsFlow, timetableSliceFlow) { calc, tt -> calc to tt }
+    ) { allYears, nav, meta, emailPair, calcAndTimetable ->
         val emailSlice = emailPair.first
         val syncError = emailPair.second
+        val calcInputs = calcAndTimetable.first
+        val timetableSlice = calcAndTimetable.second
         latestAllYears = allYears
         val active = allYears.filter { !it.year.isCompleted }
         val completed = allYears.filter { it.year.isCompleted }
@@ -336,7 +375,11 @@ class AcademicViewModel(
             isNetworkAvailable = emailSlice.isOnline,
             calculatorInputs = calcInputs,
             signedInEmail = currentUserEmail,
-            cloudSyncError = syncError
+            cloudSyncError = syncError,
+            timetable = timetableSlice.timetable,
+            timetableSettings = timetableSlice.settings,
+            isParsingTimetable = timetableSlice.isParsing,
+            timetableError = timetableSlice.error
         )
     }.stateIn(
         scope = viewModelScope,
@@ -509,6 +552,7 @@ class AcademicViewModel(
 
     private suspend fun applyRemoteWorkspace(remote: CloudWorkspaceSnapshot.Exists) {
         profileStore.setLocalMigrationConsumed(true)
+        var timetableChanged = false
         applyingRemoteSnapshot = true
         try {
             if (remote.profile != studentProfileFlow.value) {
@@ -519,6 +563,16 @@ class AcademicViewModel(
                 profileStore.saveCalculatorInputs(remote.calculatorEntries)
                 calculatorInputsFlow.value = remote.calculatorEntries
             }
+            if (remote.timetable != timetableFlow.value) {
+                profileStore.saveTimetable(remote.timetable)
+                timetableFlow.value = remote.timetable
+                timetableChanged = true
+            }
+            if (remote.timetableSettings != timetableSettingsFlow.value) {
+                profileStore.saveTimetableSettings(remote.timetableSettings)
+                timetableSettingsFlow.value = remote.timetableSettings
+                timetableChanged = true
+            }
             val currentLocalYears = repository.academicYears.first()
             lastPushedAcademicYearsSnapshot = remote.academicYears
             if (remote.academicYears != currentLocalYears) {
@@ -526,6 +580,9 @@ class AcademicViewModel(
             }
         } finally {
             applyingRemoteSnapshot = false
+        }
+        if (timetableChanged || TimetableScheduleHelper.hasAnyPeriods(remote.timetable)) {
+            rescheduleTimetableAlarmsInternal(remote.timetable, remote.timetableSettings)
         }
         cloudSyncErrorFlow.value = null
         isWorkspaceReady = true
@@ -535,6 +592,152 @@ class AcademicViewModel(
 
     fun dismissCloudSyncError() {
         cloudSyncErrorFlow.value = null
+    }
+
+    fun dismissTimetableError() {
+        timetableErrorFlow.value = null
+    }
+
+    fun rescheduleTimetableAlarms() {
+        rescheduleTimetableAlarmsInternal(timetableFlow.value, timetableSettingsFlow.value)
+    }
+
+    private fun rescheduleTimetableAlarmsInternal(
+        timetable: Map<String, List<TimetablePeriod>>,
+        settings: TimetableSettings
+    ) {
+        val app = getApplication<Application>()
+        if (!TimetableScheduleHelper.hasAnyPeriods(timetable)) {
+            TimetableAlarmScheduler.cancelAllAlarms(app)
+        } else {
+            TimetableAlarmScheduler.rescheduleAll(app, timetable, settings)
+        }
+    }
+
+    fun uploadTimetable(uri: Uri) {
+        if (isParsingTimetableFlow.value) return
+        viewModelScope.launch {
+            isParsingTimetableFlow.value = true
+            timetableErrorFlow.value = null
+            try {
+                val app = getApplication<Application>()
+                val parseResult = timetableAiParser.parseFromUri(app, uri)
+                parseResult.onSuccess { parsed ->
+                    val normalized = TimetableScheduleHelper.normalizeTimetable(parsed)
+                    timetableFlow.value = normalized
+                    profileStore.saveTimetable(normalized)
+                    rescheduleTimetableAlarmsInternal(normalized, timetableSettingsFlow.value)
+                    pushTimetableToCloud(normalized)
+                    triggerSavedIndicator()
+                    _events.tryEmit(
+                        UiEvent.ShowMessage("Timetable updated and synced!", isSuccess = true)
+                    )
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "Failed to parse timetable."
+                    timetableErrorFlow.value = msg
+                    _events.tryEmit(UiEvent.ShowMessage(msg))
+                }
+            } finally {
+                isParsingTimetableFlow.value = false
+            }
+        }
+    }
+
+    fun updateGlobalReminderMinutes(minutes: Int?) {
+        val clean = minutes?.takeIf { it in 1..180 }
+        val nextSettings = TimetableSettings(globalReminderMinutes = clean)
+        timetableSettingsFlow.value = nextSettings
+        profileStore.saveTimetableSettings(nextSettings)
+        rescheduleTimetableAlarmsInternal(timetableFlow.value, nextSettings)
+        triggerSavedIndicator()
+        viewModelScope.launch {
+            pushTimetableSettingsToCloud(nextSettings)
+        }
+        val label = if (clean == null) "Global reminder turned off" else "Global reminder set to $clean min before start"
+        _events.tryEmit(UiEvent.ShowMessage(label, isSuccess = true))
+    }
+
+    fun editTimetablePeriodSubject(dayKey: String, periodIndex: Int, newSubject: String) {
+        val current = timetableFlow.value
+        val dayPeriods = current[dayKey].orEmpty().toMutableList()
+        if (periodIndex !in dayPeriods.indices) return
+        val cleanName = newSubject.trim().take(80).ifEmpty { "Free" }
+        dayPeriods[periodIndex] = dayPeriods[periodIndex].copy(subject = cleanName)
+        val updated = current.toMutableMap().apply { put(dayKey, dayPeriods) }
+        val normalized = TimetableScheduleHelper.normalizeTimetable(updated)
+        timetableFlow.value = normalized
+        profileStore.saveTimetable(normalized)
+        rescheduleTimetableAlarmsInternal(normalized, timetableSettingsFlow.value)
+        triggerSavedIndicator()
+        viewModelScope.launch {
+            pushTimetableToCloud(normalized)
+        }
+        _events.tryEmit(UiEvent.ShowMessage("Updated period to $cleanName", isSuccess = true))
+    }
+
+    fun updateTimetablePeriodReminder(dayKey: String, periodIndex: Int, customMinutes: Int?) {
+        val current = timetableFlow.value
+        val dayPeriods = current[dayKey].orEmpty().toMutableList()
+        if (periodIndex !in dayPeriods.indices) return
+        val cleanMinutes = customMinutes?.takeIf { it in 1..180 }
+        dayPeriods[periodIndex] = dayPeriods[periodIndex].copy(customReminderMinutes = cleanMinutes)
+        val updated = current.toMutableMap().apply { put(dayKey, dayPeriods) }
+        val normalized = TimetableScheduleHelper.normalizeTimetable(updated)
+        timetableFlow.value = normalized
+        profileStore.saveTimetable(normalized)
+        rescheduleTimetableAlarmsInternal(normalized, timetableSettingsFlow.value)
+        triggerSavedIndicator()
+        viewModelScope.launch {
+            pushTimetableToCloud(normalized)
+        }
+        val msg = if (cleanMinutes != null) {
+            "Reminder set to $cleanMinutes min before start"
+        } else {
+            "Using global reminder default"
+        }
+        _events.tryEmit(UiEvent.ShowMessage(msg, isSuccess = true))
+    }
+
+    private suspend fun pushTimetableToCloud(timetable: Map<String, List<TimetablePeriod>>) {
+        cloudWriteMutex.withLock {
+            val years = repository.academicYears.first()
+            val result = firestoreRepository.saveTimetable(
+                userId = currentUserId,
+                timetable = timetable,
+                fallbackProfile = studentProfileFlow.value,
+                fallbackYears = years,
+                fallbackCalc = calculatorInputsFlow.value,
+                fallbackSettings = timetableSettingsFlow.value
+            )
+            result.onSuccess {
+                cloudSyncErrorFlow.value = null
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Failed to save timetable to Cloud Firestore"
+                cloudSyncErrorFlow.value = msg
+                _events.tryEmit(UiEvent.ShowMessage("Cloud save failed: $msg"))
+            }
+        }
+    }
+
+    private suspend fun pushTimetableSettingsToCloud(settings: TimetableSettings) {
+        cloudWriteMutex.withLock {
+            val years = repository.academicYears.first()
+            val result = firestoreRepository.saveTimetableSettings(
+                userId = currentUserId,
+                settings = settings,
+                fallbackProfile = studentProfileFlow.value,
+                fallbackYears = years,
+                fallbackCalc = calculatorInputsFlow.value,
+                fallbackTimetable = timetableFlow.value
+            )
+            result.onSuccess {
+                cloudSyncErrorFlow.value = null
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Failed to save reminder settings"
+                cloudSyncErrorFlow.value = msg
+                _events.tryEmit(UiEvent.ShowMessage("Cloud save failed: $msg"))
+            }
+        }
     }
 
     suspend fun prepareForSignOut() {
@@ -552,6 +755,10 @@ class AcademicViewModel(
         studentProfileFlow.value = StudentProfile()
         calculatorInputsFlow.value = emptyMap()
         outboxQueueFlow.value = emptyList()
+        timetableFlow.value = emptyMap()
+        timetableSettingsFlow.value = TimetableSettings()
+        timetableErrorFlow.value = null
+        TimetableAlarmScheduler.cancelAllAlarms(getApplication())
         repository.clearAllData()
         profileStore.clearUserSessionData()
         profileStore.setLocalMigrationConsumed(true)

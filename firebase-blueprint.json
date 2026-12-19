@@ -2,7 +2,7 @@
   "entities": {
     "UserWorkspace": {
       "title": "UserWorkspace",
-      "description": "Cloud-synced academic workspace for a signed-in student, storing profile settings, active and completed academic years, and standalone SGPA calculator inputs.",
+      "description": "Cloud-synced academic workspace for a signed-in student, storing profile settings, active and completed academic years, standalone SGPA calculator inputs, weekly timetable, and timetable reminder settings.",
       "type": "object",
       "properties": {
         "userId": {
@@ -20,6 +20,14 @@
         "calculatorEntries": {
           "type": "object",
           "description": "Map keyed by subjectId string storing standalone SGPA calculator credits and grade."
+        },
+        "timetable": {
+          "type": "object",
+          "description": "Optional weekly schedule map keyed by MONDAY through SATURDAY. Each value is a list of minimal period objects containing only subject, startTime, endTime, and optional customReminderMinutes."
+        },
+        "timetableSettings": {
+          "type": "object",
+          "description": "Optional timetable reminder settings containing globalReminderMinutes (nullable integer minutes before period start)."
         },
         "createdAt": {
           "type": "string",

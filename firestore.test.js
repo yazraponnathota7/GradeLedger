@@ -250,3 +250,95 @@ test("Security bounds: reject shadow fields, tampered userId/createdAt, future t
     })
   );
 });
+
+test("Timetable and timetableSettings: merge updates succeed and invalid day keys or reminder bounds fail", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const created = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      profile: validProfile(),
+      academicYears: validAcademicYears(),
+      calculatorEntries: validCalculatorEntries(),
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Merge timetable without touching profile/academicYears/calculatorEntries
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set(
+      {
+        timetable: {
+          MONDAY: [
+            { subject: "Maths", startTime: "09:00", endTime: "10:00", customReminderMinutes: 10 },
+            { subject: "Free", startTime: "10:00", endTime: "11:00" },
+          ],
+          TUESDAY: [],
+          WEDNESDAY: [],
+          THURSDAY: [],
+          FRIDAY: [],
+          SATURDAY: [],
+        },
+        updatedAt: new Date(Date.now() - 1000),
+      },
+      { merge: true }
+    )
+  );
+
+  // Merge timetableSettings (integer and null both valid)
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set(
+      {
+        timetableSettings: { globalReminderMinutes: 15 },
+        updatedAt: new Date(Date.now() - 900),
+      },
+      { merge: true }
+    )
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set(
+      {
+        timetableSettings: { globalReminderMinutes: null },
+        updatedAt: new Date(Date.now() - 800),
+      },
+      { merge: true }
+    )
+  );
+
+  // Reject invalid day key (SUNDAY)
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).set(
+      {
+        timetable: { SUNDAY: [] },
+        updatedAt: new Date(Date.now() - 700),
+      },
+      { merge: true }
+    )
+  );
+
+  // Reject out-of-range reminder minutes
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).set(
+      {
+        timetableSettings: { globalReminderMinutes: 999 },
+        updatedAt: new Date(Date.now() - 600),
+      },
+      { merge: true }
+    )
+  );
+
+  // Reject shadow field inside timetableSettings
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).set(
+      {
+        timetableSettings: { globalReminderMinutes: 10, extra: true },
+        updatedAt: new Date(Date.now() - 500),
+      },
+      { merge: true }
+    )
+  );
+});
+
