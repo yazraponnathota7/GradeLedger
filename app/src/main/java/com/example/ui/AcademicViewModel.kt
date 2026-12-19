@@ -657,12 +657,27 @@ class AcademicViewModel(
         _events.tryEmit(UiEvent.ShowMessage(label, isSuccess = true))
     }
 
-    fun editTimetablePeriodSubject(dayKey: String, periodIndex: Int, newSubject: String) {
+    fun editTimetablePeriodSubject(
+        dayKey: String,
+        periodIndex: Int,
+        fallbackPeriod: TimetablePeriod,
+        newSubject: String
+    ) {
         val current = timetableFlow.value
         val dayPeriods = current[dayKey].orEmpty().toMutableList()
-        if (periodIndex !in dayPeriods.indices) return
         val cleanName = newSubject.trim().take(80).ifEmpty { "Free" }
-        dayPeriods[periodIndex] = dayPeriods[periodIndex].copy(subject = cleanName)
+        if (periodIndex in dayPeriods.indices) {
+            dayPeriods[periodIndex] = dayPeriods[periodIndex].copy(subject = cleanName)
+        } else {
+            val matchIdx = dayPeriods.indexOfFirst {
+                it.startTime == fallbackPeriod.startTime && it.endTime == fallbackPeriod.endTime
+            }
+            if (matchIdx >= 0) {
+                dayPeriods[matchIdx] = dayPeriods[matchIdx].copy(subject = cleanName)
+            } else {
+                dayPeriods.add(fallbackPeriod.copy(subject = cleanName))
+            }
+        }
         val updated = current.toMutableMap().apply { put(dayKey, dayPeriods) }
         val normalized = TimetableScheduleHelper.normalizeTimetable(updated)
         timetableFlow.value = normalized
@@ -675,12 +690,27 @@ class AcademicViewModel(
         _events.tryEmit(UiEvent.ShowMessage("Updated period to $cleanName", isSuccess = true))
     }
 
-    fun updateTimetablePeriodReminder(dayKey: String, periodIndex: Int, customMinutes: Int?) {
+    fun updateTimetablePeriodReminder(
+        dayKey: String,
+        periodIndex: Int,
+        fallbackPeriod: TimetablePeriod,
+        customMinutes: Int?
+    ) {
         val current = timetableFlow.value
         val dayPeriods = current[dayKey].orEmpty().toMutableList()
-        if (periodIndex !in dayPeriods.indices) return
         val cleanMinutes = customMinutes?.takeIf { it in 1..180 }
-        dayPeriods[periodIndex] = dayPeriods[periodIndex].copy(customReminderMinutes = cleanMinutes)
+        if (periodIndex in dayPeriods.indices) {
+            dayPeriods[periodIndex] = dayPeriods[periodIndex].copy(customReminderMinutes = cleanMinutes)
+        } else {
+            val matchIdx = dayPeriods.indexOfFirst {
+                it.startTime == fallbackPeriod.startTime && it.endTime == fallbackPeriod.endTime
+            }
+            if (matchIdx >= 0) {
+                dayPeriods[matchIdx] = dayPeriods[matchIdx].copy(customReminderMinutes = cleanMinutes)
+            } else {
+                dayPeriods.add(fallbackPeriod.copy(customReminderMinutes = cleanMinutes))
+            }
+        }
         val updated = current.toMutableMap().apply { put(dayKey, dayPeriods) }
         val normalized = TimetableScheduleHelper.normalizeTimetable(updated)
         timetableFlow.value = normalized

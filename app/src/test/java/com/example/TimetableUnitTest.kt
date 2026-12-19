@@ -112,5 +112,143 @@ class TimetableUnitTest {
         assertEquals("09:00", mon[0].startTime)
         assertEquals("Physics", mon[1].subject)
         assertNull(mon[0].customReminderMinutes)
+        // Empty days are filled with "Free" placeholders aligned to the master slots
+        val sat = parsed["SATURDAY"].orEmpty()
+        assertEquals(2, sat.size)
+        assertTrue(sat.all { it.subject == "Free" })
+    }
+
+    @Test
+    fun collegeSectionBTimetable_handlesMergedLabsVerticalBreakAndBlankSaturday() {
+        val rawJson = """
+            {
+              "MONDAY": [
+                {"subject": "M-III", "startTime": "08:30", "endTime": "09:30"},
+                {"subject": "EDC", "startTime": "09:30", "endTime": "10:30"},
+                {"subject": "DLD", "startTime": "10:40", "endTime": "11:40"},
+                {"subject": "ECS", "startTime": "11:40", "endTime": "12:40"},
+                {"subject": "Lunch Break", "startTime": "12:40", "endTime": "13:30"},
+                {"subject": "DLD-Lab", "startTime": "13:30", "endTime": "16:30"}
+              ],
+              "TUESDAY": [
+                {"subject": "DLD", "startTime": "08:30", "endTime": "09:30"},
+                {"subject": "ECS", "startTime": "09:30", "endTime": "10:30"},
+                {"subject": "Lunch Break", "startTime": "12:40", "endTime": "13:30"},
+                {"subject": "EDC", "startTime": "13:30", "endTime": "14:30"},
+                {"subject": "DLD", "startTime": "14:30", "endTime": "15:30"},
+                {"subject": "M-III", "startTime": "15:30", "endTime": "16:30"}
+              ],
+              "WEDNESDAY": [
+                {"subject": "EDC", "startTime": "08:30", "endTime": "09:30"},
+                {"subject": "Seminar", "startTime": "13:30", "endTime": "15:30"},
+                {"subject": "ECS-Lab-I", "startTime": "13:30", "endTime": "14:30"},
+                {"subject": "ECS-Lab-I", "startTime": "14:30", "endTime": "15:30"},
+                {"subject": "ECS-Lab-I", "startTime": "15:30", "endTime": "16:30"}
+              ],
+              "THURSDAY": [
+                {"subject": "DLD-Lab", "startTime": "13:30", "endTime": "16:30"},
+                {"subject": "DLD-Lab", "startTime": "13:30", "endTime": "14:30"}
+              ],
+              "FRIDAY": [],
+              "SATURDAY": []
+            }
+        """.trimIndent()
+
+        val parsed = TimetableAiParser.parseTimetableJson(rawJson)
+        val masterSlots = TimetableScheduleHelper.uniqueTimeSlots(parsed)
+
+        // Exact 8 non-overlapping standard slots (no rogue 13:30-15:30 or 13:30-16:30 row!)
+        assertEquals(
+            listOf(
+                "08:30-09:30",
+                "09:30-10:30",
+                "10:40-11:40",
+                "11:40-12:40",
+                "12:40-13:30",
+                "13:30-14:30",
+                "14:30-15:30",
+                "15:30-16:30"
+            ),
+            masterSlots.map { "${it.startTime}-${it.endTime}" }
+        )
+
+        // Monday DLD-Lab is a single spanning block (13:30-16:30) covering rowSpan = 3
+        val mon = parsed["MONDAY"].orEmpty()
+        assertEquals(6, mon.size)
+        val monLab = mon.last()
+        assertEquals("DLD-Lab", monLab.subject)
+        assertEquals("13:30", monLab.startTime)
+        assertEquals("16:30", monLab.endTime)
+
+        val monCells = TimetableScheduleHelper.resolveGridCells(mon, masterSlots)
+        assertEquals(8, monCells.sumOf { it.rowSpan })
+        assertEquals(3, monCells.last().rowSpan)
+        assertEquals("DLD-Lab", monCells.last().period.subject)
+
+        // Split consecutive ECS-Lab-I entries merged into one 13:30-16:30 entry
+        val wedLabs = parsed["WEDNESDAY"].orEmpty().filter { it.subject == "ECS-Lab-I" }
+        assertEquals(1, wedLabs.size)
+        assertEquals("13:30", wedLabs[0].startTime)
+        assertEquals("16:30", wedLabs[0].endTime)
+
+        // Duplicate narrower DLD-Lab on Thursday collapsed into the wider 13:30-16:30 block
+        val thuLabs = parsed["THURSDAY"].orEmpty().filter { it.subject == "DLD-Lab" }
+        assertEquals(1, thuLabs.size)
+        assertEquals("13:30", thuLabs[0].startTime)
+        assertEquals("16:30", thuLabs[0].endTime)
+
+        // Lunch Break propagated to all days including empty Saturday
+        val sat = parsed["SATURDAY"].orEmpty()
+        assertEquals(8, sat.size)
+        assertEquals("Lunch Break", sat.first { it.startTime == "12:40" }.subject)
+        assertEquals(7, sat.count { it.subject == "Free" })
+        val satCells = TimetableScheduleHelper.resolveGridCells(sat, masterSlots)
+        assertEquals(8, satCells.size)
+        assertTrue(satCells.none { it.isVirtualPlaceholder })
+
+        // Global reminder excludes Free, Leisure, and Lunch Break
+        val global12 = TimetableSettings(globalReminderMinutes = 12)
+        assertEquals(12, TimetableScheduleHelper.effectiveReminderMinutes(monLab, global12))
+        assertNull(TimetableScheduleHelper.effectiveReminderMinutes(sat.first { it.startTime == "12:40" }, global12))
+        assertNull(TimetableScheduleHelper.effectiveReminderMinutes(sat.first { it.subject == "Free" }, global12))
+        assertEquals(
+            5,
+            TimetableScheduleHelper.effectiveReminderMinutes(
+                sat.first { it.startTime == "12:40" }.copy(customReminderMinutes = 5),
+                global12
+            )
+        )
+    }
+
+    @Test
+    fun shouldSchedulePeriodAlarm_firesOnlyOnceForSplitMultiHourLab() {
+        val splitLab = listOf(
+            TimetablePeriod("ECS-Lab-I", "13:30", "14:30"),
+            TimetablePeriod("ECS-Lab-I", "14:30", "15:30"),
+            TimetablePeriod("ECS-Lab-I", "15:30", "16:30")
+        )
+        assertTrue(TimetableScheduleHelper.shouldSchedulePeriodAlarm(splitLab, 0))
+        assertFalse(TimetableScheduleHelper.shouldSchedulePeriodAlarm(splitLab, 1))
+        assertFalse(TimetableScheduleHelper.shouldSchedulePeriodAlarm(splitLab, 2))
+
+        // Explicit manual override on a continuation slot still fires
+        val withOverride = listOf(
+            TimetablePeriod("ECS-Lab-I", "13:30", "14:30"),
+            TimetablePeriod("ECS-Lab-I", "14:30", "15:30", customReminderMinutes = 5)
+        )
+        assertTrue(TimetableScheduleHelper.shouldSchedulePeriodAlarm(withOverride, 0))
+        assertTrue(TimetableScheduleHelper.shouldSchedulePeriodAlarm(withOverride, 1))
+    }
+
+    @Test
+    fun resolveGridCells_fillsUncoveredLegacySlotsWithTappableFreePlaceholders() {
+        val slots = listOf(
+            com.example.data.TimetableTimeSlot("09:00", "10:00"),
+            com.example.data.TimetableTimeSlot("10:00", "11:00")
+        )
+        val legacySaturday = emptyList<TimetablePeriod>()
+        val cells = TimetableScheduleHelper.resolveGridCells(legacySaturday, slots)
+        assertEquals(2, cells.size)
+        assertTrue(cells.all { it.isVirtualPlaceholder && it.period.subject == "Free" && it.periodIndex == -1 })
     }
 }

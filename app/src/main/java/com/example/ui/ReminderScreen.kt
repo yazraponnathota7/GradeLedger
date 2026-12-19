@@ -131,8 +131,8 @@ fun ReminderScreen(
     onUploadTimetable: (Uri) -> Unit,
     onDismissTimetableError: () -> Unit,
     onUpdateGlobalReminder: (Int?) -> Unit,
-    onEditPeriodSubject: (dayKey: String, periodIndex: Int, newName: String) -> Unit,
-    onUpdatePeriodReminder: (dayKey: String, periodIndex: Int, customMinutes: Int?) -> Unit,
+    onEditPeriodSubject: (dayKey: String, periodIndex: Int, period: TimetablePeriod, newName: String) -> Unit,
+    onUpdatePeriodReminder: (dayKey: String, periodIndex: Int, period: TimetablePeriod, customMinutes: Int?) -> Unit,
     onPermissionsUpdated: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -500,7 +500,7 @@ fun ReminderScreen(
             globalMinutes = uiState.timetableSettings.globalReminderMinutes,
             onDismiss = { selectedCell = null },
             onEditNameConfirm = { newName ->
-                onEditPeriodSubject(cell.dayKey, cell.periodIndex, newName)
+                onEditPeriodSubject(cell.dayKey, cell.periodIndex, cell.period, newName)
                 selectedCell = null
             },
             onSetReminderConfirm = { customMinutes ->
@@ -510,7 +510,7 @@ fun ReminderScreen(
                 ) {
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
-                onUpdatePeriodReminder(cell.dayKey, cell.periodIndex, customMinutes)
+                onUpdatePeriodReminder(cell.dayKey, cell.periodIndex, cell.period, customMinutes)
                 selectedCell = null
             }
         )
@@ -781,7 +781,9 @@ private fun WeeklyTimetableGrid(
     onCellClick: (dayKey: String, periodIndex: Int, period: TimetablePeriod) -> Unit
 ) {
     val timeColWidth = 76.dp
-    val dayColWidth = 122.dp
+    val dayColWidth = 126.dp
+    val slotRowHeight = 78.dp
+    val dividerThickness = 1.dp
     val horizontalScrollState = rememberScrollState()
 
     Surface(
@@ -793,7 +795,7 @@ private fun WeeklyTimetableGrid(
             .testTag("weekly_timetable_grid")
     ) {
         Row(modifier = Modifier.fillMaxWidth()) {
-            // Sticky Time Column
+            // Sticky Time Column (deduplicated, chronologically sorted standard slots)
             Column(modifier = Modifier.width(timeColWidth)) {
                 Box(
                     contentAlignment = Alignment.Center,
@@ -809,13 +811,13 @@ private fun WeeklyTimetableGrid(
                         color = Slate600
                     )
                 }
-                HorizontalDivider(color = SlateBorder)
+                HorizontalDivider(thickness = dividerThickness, color = SlateBorder)
                 timeSlots.forEachIndexed { idx, slot ->
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(78.dp)
+                            .height(slotRowHeight)
                             .background(SlateSurfaceMuted)
                             .padding(horizontal = 4.dp)
                     ) {
@@ -841,7 +843,7 @@ private fun WeeklyTimetableGrid(
                         }
                     }
                     if (idx < timeSlots.lastIndex) {
-                        HorizontalDivider(color = SlateBorder)
+                        HorizontalDivider(thickness = dividerThickness, color = SlateBorder)
                     }
                 }
             }
@@ -855,6 +857,9 @@ private fun WeeklyTimetableGrid(
                 TIMETABLE_DAYS.forEach { dayKey ->
                     val isToday = dayKey == todayKey
                     val dayPeriods = timetable[dayKey].orEmpty()
+                    val resolvedCells = remember(dayPeriods, timeSlots) {
+                        TimetableScheduleHelper.resolveGridCells(dayPeriods, timeSlots)
+                    }
                     Column(
                         modifier = Modifier
                             .width(dayColWidth)
@@ -874,55 +879,45 @@ private fun WeeklyTimetableGrid(
                                 color = if (isToday) PureWhite else Slate700
                             )
                         }
-                        HorizontalDivider(color = SlateBorder)
+                        HorizontalDivider(thickness = dividerThickness, color = SlateBorder)
 
-                        timeSlots.forEachIndexed { rowIdx, slot ->
-                            val matchIndex = dayPeriods.indexOfFirst {
-                                it.startTime == slot.startTime && it.endTime == slot.endTime
-                            }
-                            val period = if (matchIndex >= 0) dayPeriods[matchIndex] else null
-                            val startMin = TimetableScheduleHelper.timeToMinutes(slot.startTime)
-                            val endMin = TimetableScheduleHelper.timeToMinutes(slot.endTime)
+                        resolvedCells.forEach { entry ->
+                            val cellHeight = slotRowHeight * entry.rowSpan +
+                                dividerThickness * (entry.rowSpan - 1)
+                            val startMin = TimetableScheduleHelper.timeToMinutes(entry.period.startTime)
+                            val endMin = TimetableScheduleHelper.timeToMinutes(entry.period.endTime)
                             val isNowCell = isToday && startMin != null && endMin != null &&
                                 nowMinutes in startMin until endMin
+
+                            val cellTag = if (entry.periodIndex >= 0) {
+                                "timetable_cell_${dayKey}_${entry.periodIndex}"
+                            } else {
+                                "timetable_cell_${dayKey}_slot_${entry.slotStartIndex}"
+                            }
 
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(78.dp)
+                                    .height(cellHeight)
                                     .padding(4.dp)
                             ) {
-                                if (period != null) {
-                                    TimetablePeriodCell(
-                                        period = period,
-                                        effectiveMinutes = TimetableScheduleHelper.effectiveReminderMinutes(
-                                            period,
-                                            settings
-                                        ),
-                                        isActiveNow = isNowCell,
-                                        onClick = { onCellClick(dayKey, matchIndex, period) },
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .testTag("timetable_cell_${dayKey}_${matchIndex}")
-                                    )
-                                } else {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(SlateSurfaceMuted.copy(alpha = 0.45f))
-                                    ) {
-                                        Text(
-                                            text = "—",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = Slate400
-                                        )
-                                    }
-                                }
+                                TimetablePeriodCell(
+                                    period = entry.period,
+                                    rowSpan = entry.rowSpan,
+                                    effectiveMinutes = TimetableScheduleHelper.effectiveReminderMinutes(
+                                        entry.period,
+                                        settings
+                                    ),
+                                    isActiveNow = isNowCell,
+                                    onClick = { onCellClick(dayKey, entry.periodIndex, entry.period) },
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .testTag(cellTag)
+                                )
                             }
-                            if (rowIdx < timeSlots.lastIndex) {
-                                HorizontalDivider(color = SlateBorder)
+                            val lastCoveredRow = entry.slotStartIndex + entry.rowSpan - 1
+                            if (lastCoveredRow < timeSlots.lastIndex) {
+                                HorizontalDivider(thickness = dividerThickness, color = SlateBorder)
                             }
                         }
                     }
@@ -935,29 +930,39 @@ private fun WeeklyTimetableGrid(
 @Composable
 private fun TimetablePeriodCell(
     period: TimetablePeriod,
+    rowSpan: Int,
     effectiveMinutes: Int?,
     isActiveNow: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isBreak = TimetableScheduleHelper.isBreakPeriod(period.subject)
     val isLeisure = TimetableScheduleHelper.isLeisurePeriod(period.subject)
+    val isMultiHourBlock = rowSpan >= 2
     val hasCustomReminder = period.customReminderMinutes != null && period.customReminderMinutes > 0
+    val durationLabel = remember(period.startTime, period.endTime) {
+        TimetableScheduleHelper.formatDurationLabel(period.startTime, period.endTime)
+    }
 
     val bgColor = when {
         isActiveNow -> IndigoSoft
-        isLeisure -> SlateSurfaceMuted.copy(alpha = 0.7f)
+        isBreak -> AmberSoft.copy(alpha = 0.5f)
+        isLeisure -> SlateSurfaceMuted.copy(alpha = 0.6f)
+        isMultiHourBlock -> IndigoSoft.copy(alpha = 0.55f)
         else -> PureWhite
     }
     val borderColor = when {
         isActiveNow -> IndigoPrimary
         hasCustomReminder -> EmeraldDark.copy(alpha = 0.55f)
+        isBreak -> AmberSoftBorder
         isLeisure -> SlateBorder
+        isMultiHourBlock -> IndigoPrimary.copy(alpha = 0.45f)
         else -> IndigoSoftBorder
     }
 
     Surface(
         color = bgColor,
-        border = BorderStroke(if (isActiveNow) 1.5.dp else 1.dp, borderColor),
+        border = BorderStroke(if (isActiveNow || isMultiHourBlock) 1.5.dp else 1.dp, borderColor),
         shape = RoundedCornerShape(10.dp),
         modifier = modifier
             .minimumInteractiveComponentSize()
@@ -970,19 +975,34 @@ private fun TimetablePeriodCell(
                 .fillMaxSize()
                 .padding(horizontal = 7.dp, vertical = 6.dp)
         ) {
-            Text(
-                text = period.subject.ifBlank { "Free" },
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (isLeisure) FontWeight.Medium else FontWeight.SemiBold,
-                color = when {
-                    isActiveNow -> IndigoDark
-                    isLeisure -> Slate500
-                    else -> Slate900
-                },
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                lineHeight = 14.sp
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = period.subject.ifBlank { "Free" },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isLeisure && !isBreak) FontWeight.Medium else FontWeight.SemiBold,
+                    color = when {
+                        isActiveNow -> IndigoDark
+                        isBreak -> AmberDark
+                        isLeisure -> Slate500
+                        isMultiHourBlock -> IndigoDark
+                        else -> Slate900
+                    },
+                    maxLines = if (isMultiHourBlock) 4 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = 14.sp
+                )
+                if (isMultiHourBlock && !isLeisure) {
+                    Text(
+                        text = "${period.startTime}–${period.endTime}" +
+                            (if (durationLabel != null) " · $durationLabel" else ""),
+                        style = TabularNumericStyle.copy(fontSize = 10.sp),
+                        fontWeight = FontWeight.Medium,
+                        color = IndigoPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1017,7 +1037,14 @@ private fun TimetablePeriodCell(
                     Text(
                         text = "Alert ${effectiveMinutes}m",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = Slate500,
+                        color = if (isMultiHourBlock) IndigoDark else Slate500,
+                        maxLines = 1
+                    )
+                } else if (isBreak) {
+                    Text(
+                        text = "Break",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = AmberDark.copy(alpha = 0.85f),
                         maxLines = 1
                     )
                 } else if (isLeisure) {

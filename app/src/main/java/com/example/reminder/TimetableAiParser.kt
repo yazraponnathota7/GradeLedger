@@ -83,13 +83,12 @@ class TimetableAiParser {
     private val systemPromptText = """
         Extract the complete weekly class timetable from the provided image(s) into strict JSON grouped by day keys: "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY".
         Rules:
-        - Each period object must contain ONLY: "subject" (string), "startTime" (24-hour "HH:mm"), and "endTime" (24-hour "HH:mm").
-        - Do NOT include day, room, faculty, or type fields.
-        - Convert 12-hour times (like 1:30 PM or 2:00) cleanly to 24-hour HH:mm (13:30, 14:00) based on a typical daytime school/college timetable.
-        - Treat blank cells, "-", "Free", "Leisure", "Break", "Lunch", or "Recess" as leisure periods using "Free", "Leisure", or "Break" as the subject.
-        - Keep merged multi-hour lab/class blocks as a single period spanning the full startTime to endTime.
-        - If a day has no classes visible (e.g., Saturday), return an empty array [] for that day.
-        - Order periods chronologically within each day.
+        1. Master time columns: First read the single master list of period time columns from the top header row (for example: 08:30-09:30, 09:30-10:30, 10:40-11:40, 11:40-12:40, 12:40-13:30 Lunch Break, 13:30-14:30, 14:30-15:30, 15:30-16:30). Convert all times cleanly to 24-hour "HH:mm" format (e.g., 1:30 or 1:30 PM -> "13:30", 4:30 -> "16:30") based on a typical daytime college/school schedule.
+        2. Merged multi-hour cells (Labs / Workshops): Whenever a subject spans multiple consecutive header columns (e.g., DLD-Lab, EDC-Lab, ECS-Lab-I spanning 13:30 to 16:30), emit it as ONE single period object with the exact startTime of the first spanned column and the exact endTime of the last spanned column (e.g., {"subject": "DLD-Lab", "startTime": "13:30", "endTime": "16:30"}). Do NOT duplicate it or create overlapping rows.
+        3. Vertical spanning columns (Lunch Break / Recess / Short Break): Whenever a break column such as "Lunch Break" (12:40-13:30) spans vertically across the day rows, include that break period (e.g., {"subject": "Lunch Break", "startTime": "12:40", "endTime": "13:30"}) in EVERY day ("MONDAY" through "SATURDAY") automatically.
+        4. Empty / blank cells & empty days: For EVERY uncovered master time column on EVERY day from "MONDAY" through "SATURDAY"—including blank cells, "-", "Free", "Leisure", and completely empty days like Saturday—emit {"subject": "Free", "startTime": "<slotStart>", "endTime": "<slotEnd>"} so NO cell is missing from the JSON.
+        5. Strict minimal fields: Each period object must contain ONLY "subject" (string), "startTime" (24-hour "HH:mm"), and "endTime" (24-hour "HH:mm"). Do NOT include day, room, faculty, section, or type fields.
+        6. Ordering: Order periods chronologically within each day with zero overlapping entries on the same day.
     """.trimIndent()
 
     private fun buildConfig(level: ThinkingLevel) = generationConfig {
@@ -275,7 +274,7 @@ class TimetableAiParser {
         internal fun parseTimetableJson(jsonString: String): Map<String, List<TimetablePeriod>> {
             val root = SimpleJson.parse(jsonString) as? Map<*, *>
                 ?: throw IllegalArgumentException("Invalid timetable JSON object.")
-            val result = linkedMapOf<String, List<TimetablePeriod>>()
+            val cleanedByDay = linkedMapOf<String, List<TimetablePeriod>>()
             TIMETABLE_DAYS.forEach { day ->
                 val arr = root[day] as? List<*> ?: emptyList<Any?>()
                 val periods = mutableListOf<TimetablePeriod>()
@@ -288,6 +287,9 @@ class TimetableAiParser {
                     val endTime = TimetableScheduleHelper.normalizeTime(
                         (obj["endTime"] as? String).orEmpty()
                     ) ?: return@forEach
+                    val startMin = TimetableScheduleHelper.timeToMinutes(startTime) ?: return@forEach
+                    val endMin = TimetableScheduleHelper.timeToMinutes(endTime) ?: return@forEach
+                    if (startMin >= endMin) return@forEach
                     periods.add(
                         TimetablePeriod(
                             subject = subject,
@@ -297,9 +299,12 @@ class TimetableAiParser {
                         )
                     )
                 }
-                result[day] = TimetableScheduleHelper.sortedPeriods(periods)
+                cleanedByDay[day] = TimetableScheduleHelper.deduplicateAndMergeDay(
+                    periods = periods,
+                    mergeContiguousSameSubject = true
+                )
             }
-            return result
+            return TimetableScheduleHelper.fillMissingGridCells(cleanedByDay)
         }
     }
 }

@@ -99,6 +99,9 @@ object TimetableAlarmScheduler {
             val calendarDay = TimetableScheduleHelper.calendarDayFromDayKey(dayKey) ?: return@forEachIndexed
             val periods = TimetableScheduleHelper.sortedPeriods(timetable[dayKey].orEmpty())
             periods.forEachIndexed { periodIndex, period ->
+                if (!TimetableScheduleHelper.shouldSchedulePeriodAlarm(periods, periodIndex)) {
+                    return@forEachIndexed
+                }
                 val minutesBefore = TimetableScheduleHelper.effectiveReminderMinutes(period, settings)
                     ?: return@forEachIndexed
                 val triggerAt = computeNextTriggerMillis(
